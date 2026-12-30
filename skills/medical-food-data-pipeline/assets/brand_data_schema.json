@@ -55,6 +55,57 @@
             "pattern": "^[A-Za-z0-9_\\- ]+$",
             "description": "Unique product identifier (<=31 chars to serve directly as an Excel worksheet name)."
           },
+          "sheet_name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 31,
+            "description": "Optional Excel worksheet name override (<=31 chars)."
+          },
+          "set1_file": {
+            "type": "string",
+            "description": "Optional Set 1 Markdown filename override (e.g. '01_Sample_Label.md')."
+          },
+          "set2_file": {
+            "type": "string",
+            "description": "Optional Set 2 Markdown filename override (e.g. '02_Sample_Ingredients_Nutrition_1000kcal.md')."
+          },
+          "standalone_excel": {
+            "type": "string",
+            "pattern": "\\.xlsx$",
+            "description": "Optional Standalone Excel filename override (shared across variants in multi-flavor folders)."
+          },
+          "secondary_col_label": {
+            "type": "string",
+            "description": "Optional label for the second nutrition column (e.g. 'ต่อ 100 kcal', 'ต่อ 100 กรัม')."
+          },
+          "secondary_value": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "Optional reference mass/volume for the second nutrition column."
+          },
+          "secondary_kcal": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "Optional reference energy (kcal) for the second nutrition column (e.g. 100.0 or 1000.0)."
+          },
+          "serving_scoops": { "type": "string" },
+          "water_ml_per_serving": { "type": "number", "exclusiveMinimum": 0 },
+          "net_weight_text": { "type": "string" },
+          "storage_note": { "type": "string" },
+          "consumer_service": { "type": "string" },
+          "doc_code": { "type": "string" },
+          "product_code": { "type": "string" },
+          "additives_ins": { "type": "string" },
+          "special_system_name": { "type": "string" },
+          "dilution_table": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "minItems": 6,
+              "maxItems": 6
+            },
+            "description": "Optional clinical dilution rows: [concentration, powder_g, scoops, water_ml, final_ml, kcal]."
+          },
           "folder": {
             "type": "string",
             "minLength": 1,

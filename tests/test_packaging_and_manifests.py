@@ -71,7 +71,7 @@ class TestPackagingAndManifests(unittest.TestCase):
                 self.assertEqual(data.get("name"), "medical-food-data-pipeline")
                 self.assertEqual(data.get("skills"), "./skills/")
                 self.assertEqual(data.get("license"), "MIT")
-                self.assertEqual(data.get("version"), "0.3.0")
+                self.assertEqual(data.get("version"), "0.4.0")
 
             if is_marketplace:
                 self.assertEqual(data.get("name"), "medical-food-data-pipeline-marketplace")
@@ -84,7 +84,7 @@ class TestPackagingAndManifests(unittest.TestCase):
                 self.assertEqual(entry.get("source"), "./")
                 self.assertEqual(entry.get("skills"), "./skills/")
                 self.assertEqual(entry.get("license"), "MIT")
-                self.assertEqual(entry.get("version"), "0.3.0")
+                self.assertEqual(entry.get("version"), "0.4.0")
 
     def test_pyproject_toml(self):
         """Verify pyproject.toml conforms to PEP 621 specifications."""
@@ -96,7 +96,7 @@ class TestPackagingAndManifests(unittest.TestCase):
 
         project = data.get("project", {})
         self.assertEqual(project.get("name"), "medical-food-data-pipeline-skill")
-        self.assertEqual(project.get("version"), "0.3.0")
+        self.assertEqual(project.get("version"), "0.4.0")
         self.assertEqual(project.get("requires-python"), ">=3.10")
         self.assertIn("openpyxl>=3.1.0", project.get("dependencies", []))
         self.assertNotIn("<AUTHOR_NAME>", raw_text)
@@ -319,7 +319,7 @@ class TestSkillMdAndStylingPortability(unittest.TestCase):
 
         self.assertIn("Anirut Kepan, RD", readme_text)
         self.assertIn("anirutkep/medical-food-data-pipeline", readme_text)
-        self.assertIn("0.3.0", readme_text)
+        self.assertIn("0.4.0", readme_text)
         self.assertIn("เรื่อง ฉลากโภชนาการ", readme_text)
 
     def test_clinical_disclaimer_present(self):

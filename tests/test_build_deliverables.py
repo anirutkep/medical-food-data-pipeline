@@ -211,6 +211,117 @@ class TestBuildDeliverablesV030(unittest.TestCase):
             self.assertTrue((out_dir / "README.md").is_file())
             self.assertTrue((out_dir / "NutriSample_Multi_Nutrition_1000kcal.xlsx").is_file())
 
+    def test_v040_schema_v21_secondary_kcal_dilution_and_multi_flavor_excel(self):
+        """v0.4.0: Test .json pipeline_audit loader, secondary_kcal, dilution_table, and shared multi-flavor Excel."""
+        from pipeline_audit import load_canonical_products
+
+        payload = {
+            "BRAND_META": {
+                "brand_name": "NutriSample_Flavors",
+                "master_excel": "NutriSample_Flavors_Nutrition_1000kcal.xlsx",
+            },
+            "PRODUCTS": [
+                {
+                    "id": "Alpha_Vanilla",
+                    "sheet_name": "Alpha_Vanilla",
+                    "folder": "Alpha",
+                    "set1_file": "01_Alpha_Vanilla_Label.md",
+                    "set2_file": "02_Alpha_Vanilla_Ingredients_Nutrition_1000kcal.md",
+                    "standalone_excel": "Alpha_Nutrition_1000kcal.xlsx",
+                    "trade_th": "อัลฟ่า กลิ่นวานิลลา",
+                    "trade_en": "Alpha Vanilla",
+                    "base_type": "powder",
+                    "base_value": 50.0,
+                    "base_kcal": 225.0,
+                    "serving_g": 50.0,
+                    "serving_kcal": 225.0,
+                    "secondary_kcal": 100.0,
+                    "secondary_col_label": "ต่อ 100 kcal",
+                    "serving_scoops": "5 ช้อน",
+                    "water_ml_per_serving": 180,
+                    "reconstituted_ml_per_serving": 200,
+                    "dilution_table": [
+                        ["1.0 kcal/mL", "50 g", "5 ช้อน", "180 mL", "200 mL", "225 kcal"],
+                    ],
+                    "nominal_pcf": [16, 30, 54],
+                    "clinical_exemptions": [],
+                    "ingredients": [
+                        ["มอลโทเดกซ์ทริน (Maltodextrin)", 56.0, "Carbohydrate"],
+                        ["โปรตีนนม (Milk protein)", 20.0, "Protein"],
+                        ["น้ำมันพืชรวม (Vegetable oil)", 16.0, "Fat"],
+                        ["วิตามินและเกลือแร่รวม", 8.0, "Micronutrients"],
+                    ],
+                    "nutrients": [
+                        ["พลังงาน (Energy)", "kcal", 225.0, 100.0],
+                        ["โปรตีน (Protein)", "g", 9.0, 4.0],
+                        ["ไขมันทั้งหมด (Total Fat)", "g", 7.5, 3.33],
+                        ["คาร์โบไฮเดรตทั้งหมด (Total Carbohydrate)", "g", 30.38, 13.5],
+                        ["แคลเซียม (Calcium)", "mg", 200.0, 88.89],
+                    ],
+                },
+                {
+                    "id": "Alpha_Cereal",
+                    "sheet_name": "Alpha_Cereal",
+                    "folder": "Alpha",
+                    "set1_file": "01_Alpha_Cereal_Label.md",
+                    "set2_file": "02_Alpha_Cereal_Ingredients_Nutrition_1000kcal.md",
+                    "standalone_excel": "Alpha_Nutrition_1000kcal.xlsx",
+                    "trade_th": "อัลฟ่า กลิ่นธัญพืช",
+                    "trade_en": "Alpha Cereal",
+                    "base_type": "powder",
+                    "base_value": 50.0,
+                    "base_kcal": 225.0,
+                    "serving_g": 50.0,
+                    "serving_kcal": 225.0,
+                    "secondary_kcal": 100.0,
+                    "secondary_col_label": "ต่อ 100 kcal",
+                    "nominal_pcf": [16, 30, 54],
+                    "clinical_exemptions": [],
+                    "ingredients": [
+                        ["มอลโทเดกซ์ทริน (Maltodextrin)", 56.0, "Carbohydrate"],
+                        ["โปรตีนนม (Milk protein)", 20.0, "Protein"],
+                        ["น้ำมันพืชรวม (Vegetable oil)", 16.0, "Fat"],
+                        ["วิตามินและเกลือแร่รวม", 8.0, "Micronutrients"],
+                    ],
+                    "nutrients": [
+                        ["พลังงาน (Energy)", "kcal", 225.0, 100.0],
+                        ["โปรตีน (Protein)", "g", 9.0, 4.0],
+                        ["ไขมันทั้งหมด (Total Fat)", "g", 7.5, 3.33],
+                        ["คาร์โบไฮเดรตทั้งหมด (Total Carbohydrate)", "g", 30.38, 13.5],
+                        ["แคลเซียม (Calcium)", "mg", 200.0, 88.89],
+                    ],
+                },
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            data_json = tmp_path / "flavors.json"
+            data_json.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            out_dir = tmp_path / "out"
+
+            meta, prods = load_canonical_products(data_json)
+            self.assertEqual(meta["brand_name"], "NutriSample_Flavors")
+            self.assertEqual(len(prods), 2)
+
+            res = build_brand_deliverables(data_json, out_dir, with_readme=True, run_audit=True, strict_audit=True)
+            self.assertTrue(res["audit"]["passed"], f"Strict audit failed: {res['audit']}")
+
+            # Shared standalone Excel must have overview + 2 flavor sheets + normalized sheet
+            shared_xlsx = out_dir / "Alpha" / "Alpha_Nutrition_1000kcal.xlsx"
+            self.assertTrue(shared_xlsx.is_file())
+            wb = openpyxl.load_workbook(str(shared_xlsx), data_only=False)
+            self.assertEqual(
+                wb.sheetnames,
+                ["00_ภาพรวมผลิตภัณฑ์", "Alpha_Vanilla", "Alpha_Cereal", "Normalized_1000kcal_445"],
+            )
+            self.assertEqual(wb["Normalized_1000kcal_445"].freeze_panes, "D5")
+
+            # Dilution table and secondary_col_label rendered
+            s1_txt = (out_dir / "Alpha" / "01_Alpha_Vanilla_Label.md").read_text(encoding="utf-8")
+            self.assertIn("Clinical Dilution Table", s1_txt)
+            self.assertIn("ต่อ 100 kcal", s1_txt)
+            self.assertIn("1.0 kcal/mL", s1_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

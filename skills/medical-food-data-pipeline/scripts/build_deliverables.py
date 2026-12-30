@@ -138,7 +138,25 @@ def _net_weight_info(p: Dict[str, Any]) -> Tuple[float, str]:
 
 
 def _sheet_name(p: Dict[str, Any]) -> str:
-    return str(p["id"])[:31]
+    return str(p.get("sheet_name") or p["id"])[:31]
+
+
+def _filenames(p: Dict[str, Any]) -> Tuple[str, str, str]:
+    """Return (set1_file, set2_file, standalone_excel) honoring optional v2.1 overrides."""
+    pid = str(p["id"])
+    return (
+        str(p.get("set1_file") or f"01_{pid}_Label.md"),
+        str(p.get("set2_file") or f"02_{pid}_Ingredients_Nutrition_1000kcal.md"),
+        str(p.get("standalone_excel") or f"{pid}_Nutrition_1000kcal.xlsx"),
+    )
+
+
+def _secondary_col_label(p: Dict[str, Any]) -> str:
+    if p.get("secondary_col_label"):
+        return str(p["secondary_col_label"])
+    _, serv_unit, _ = _product_units(p)
+    serv_size = _serving_size(p)
+    return f"ต่อ 1 หน่วยบริโภค ({serv_size:.1f} {serv_unit})"
 
 
 def _get_styles(font_name: str = "TH Sarabun New") -> Dict[str, Any]:
@@ -197,6 +215,8 @@ def generate_set1_markdown(product: Dict[str, Any], output_path: Path) -> None:
     base_kcal = float(p["base_kcal"])
     serv_kcal = float(p["serving_kcal"])
     _, net_wt_desc = _net_weight_info(p)
+    if p.get("net_weight_text"):
+        net_wt_desc = str(p["net_weight_text"])
 
     pkg_type = p.get("pkg_type") or ("กล่องพร้อมดื่ม (RTD Liquid)" if p["base_type"] == "rtd_liquid" else "กระป๋องชนิดผง (Powder Can)")
     generic = p.get("generic") or "อาหารทางการแพทย์ (Medical Food)"
@@ -208,8 +228,13 @@ def generate_set1_markdown(product: Dict[str, Any], output_path: Path) -> None:
     barcode = p.get("barcode") or "N/A"
     manufacturer = p.get("manufacturer") or "ไม่ระบุ"
     importer_line = f"\n* **ผู้นำเข้า/ผู้จัดจำหน่าย:** {p['importer']}" if p.get("importer") else ""
+    doc_code_line = f"\n* **รหัสเอกสารกำกับฉลาก:** `{p['doc_code']}`" if p.get("doc_code") else ""
+    product_code_line = f"\n* **รหัสสินค้า:** `{p['product_code']}`" if p.get("product_code") else ""
+    consumer_line = f"\n* **ศูนย์บริการผู้บริโภค:** {p['consumer_service']}" if p.get("consumer_service") else ""
     osmo_line = f"\n   * **ออสโมแลลิตี (Osmolality):** {p['osmolality']}" if p.get("osmolality") else ""
     allergens = p.get("allergens") or "ตรวจสอบข้อมูลผู้แพ้อาหารบนฉลากจริง"
+    additives_line = f"\n* **วัตถุเจือปนอาหาร (Food Additives):** {p['additives_ins']}" if p.get("additives_ins") else ""
+    sec_label = _secondary_col_label(p)
 
     extra_contras = [str(c) for c in (p.get("contraindications") or []) if str(c).strip()]
     contra_lines = [
@@ -245,13 +270,34 @@ def generate_set1_markdown(product: Dict[str, Any], output_path: Path) -> None:
         )
     else:
         recon_ml = p.get("reconstituted_ml_per_serving")
+        water_ml = p.get("water_ml_per_serving")
+        scoops_txt = f" ({p['serving_scoops']})" if p.get("serving_scoops") else ""
+        water_txt = f"กับน้ำสะอาด **{float(water_ml):.0f} มล.**" if water_ml else "กับน้ำสะอาดอุ่นหรือน้ำอุณหภูมิห้องตามอัตราส่วนฉลาก"
         vol_txt = f" จะได้สารอาหารปริมาตรประมาณ **{float(recon_ml):.0f} มล.**" if recon_ml else ""
         prep_block = (
-            f"* ผสมผง **{serv_size:.1f} {serv_unit}** กับน้ำสะอาดอุ่นหรือน้ำอุณหภูมิห้องตามอัตราส่วนฉลาก คนให้ละลาย{vol_txt} "
+            f"* ผสมผง **{serv_size:.1f} {serv_unit}**{scoops_txt} {water_txt} คนให้ละลาย{vol_txt} "
             f"ให้พลังงาน **{serv_kcal:.0f} กิโลแคลอรี**"
         )
     if p.get("preparation_note"):
         prep_block += f"\n* {p['preparation_note']}"
+
+    dilution_block = ""
+    if isinstance(p.get("dilution_table"), list) and p["dilution_table"]:
+        d_rows = [
+            "\n#### 4.2 ตารางการเตรียมความเข้มข้นทางคลินิก (Clinical Dilution Table)\n",
+            "| ความเข้มข้น | ปริมาณผง | จำนวนช้อนตวง | น้ำที่เติม | ปริมาตรสุทธิ | พลังงาน |",
+            "|:---:|:---:|:---:|:---:|:---:|:---:|",
+        ]
+        for row in p["dilution_table"]:
+            if isinstance(row, (list, tuple)) and len(row) >= 6:
+                d_rows.append(f"| {row[0]} | {row[1]} | {row[2]} | {row[3]} | {row[4]} | {row[5]} |")
+        dilution_block = "\n".join(d_rows) + "\n"
+
+    storage_text = (
+        str(p["storage_note"])
+        if p.get("storage_note")
+        else "เมื่อเปิดบรรจุภัณฑ์แล้ว ปิดฝาให้สนิท เก็บในที่แห้งและเย็น หลีกเลี่ยงแสงแดด และควรใช้ให้หมดภายใน 1 เดือน (สำหรับสูตรน้ำพร้อมดื่มหลังเปิดควรแช่เย็นและใช้ให้หมดภายใน 24 ชั่วโมง)"
+    )
 
     content = f"""# ข้อมูลฉลากผลิตภัณฑ์ฉบับสมบูรณ์ 360 องศา (Full Product Label 360°)
 ## {p['trade_th']} ({p['trade_en']})
@@ -272,7 +318,7 @@ def generate_set1_markdown(product: Dict[str, Any], output_path: Path) -> None:
 * **รหัส Made in Thailand (MiT):** {mit_code}
 * **บาร์โค้ด (Barcode):** {barcode}
 * **การรับรองเครื่องหมายฮาลาล:** {halal}
-* **ผู้ผลิต (Manufacturer):** {manufacturer}{importer_line}
+* **ผู้ผลิต (Manufacturer):** {manufacturer}{importer_line}{doc_code_line}{product_code_line}{consumer_line}
 
 ---
 
@@ -292,7 +338,7 @@ def generate_set1_markdown(product: Dict[str, Any], output_path: Path) -> None:
 |:---:|:---|:---:|:---:|:---|
 {ing_table}
 
-* **ข้อมูลสำหรับผู้แพ้อาหาร (Allergen Information):** {allergens}
+* **ข้อมูลสำหรับผู้แพ้อาหาร (Allergen Information):** {allergens}{additives_line}
 
 ---
 
@@ -300,19 +346,19 @@ def generate_set1_markdown(product: Dict[str, Any], output_path: Path) -> None:
 
 #### 4.1 การเตรียมสำหรับดื่มเสริมมื้ออาหาร (Oral Feeding)
 {prep_block}
-
+{dilution_block}
 #### 4.2 โปรโตคอลการบริหารทางสายให้อาหาร (Tube Administration Protocol)
 * ปรับอัตราการไหลแบบหยดต่อเนื่อง (Continuous Drip เช่น 20–50 mL/h) หรือการให้เป็นมื้อ (Intermittent/Bolus Feeding) ตามคำสั่งแพทย์และนักกำหนดอาหาร
 * **การล้างสายยาง (Water Flush Invariant):** ต้อง Flush สายให้อาหารด้วยน้ำต้มสุกสะอาด **20–30 มล.** ก่อนและหลังให้อาหารทุกครั้ง หรือทุก 4 ชั่วโมงกรณีให้แบบหยดต่อเนื่อง เพื่อป้องกันสายยางอุดตันและรักษาความสะอาด
 
 #### 4.3 การเก็บรักษา (Storage Guidelines)
-* เมื่อเปิดบรรจุภัณฑ์แล้ว ปิดฝาให้สนิท เก็บในที่แห้งและเย็น หลีกเลี่ยงแสงแดด และควรใช้ให้หมดภายใน 1 เดือน (สำหรับสูตรน้ำพร้อมดื่มหลังเปิดควรแช่เย็นและใช้ให้หมดภายใน 24 ชั่วโมง)
+* {storage_text}
 
 ---
 
 ### 5. ตารางข้อมูลโภชนาการฉบับเต็มตามฉลากจริง (Full Nutrition Facts)
 
-| รายการสารอาหาร | หน่วยตามฉลาก | ต่อ {base_val:.0f} {base_unit} | ต่อ 1 หน่วยบริโภค ({serv_size:.1f} {serv_unit}) |
+| รายการสารอาหาร | หน่วยตามฉลาก | ต่อ {base_val:.0f} {base_unit} | {sec_label} |
 |:---|:---:|:---:|:---:|
 {nut_table}
 """
@@ -383,10 +429,11 @@ def generate_set2_markdown(product: Dict[str, Any], output_path: Path) -> None:
     f_pct = (f_kcal / tot_kcal) * 100.0 if tot_kcal > 0 else 0.0
 
     custom_systems = p.get("special_systems")
+    sys_name_line = f"**{p['special_system_name']}**\n\n" if p.get("special_system_name") else ""
     if isinstance(custom_systems, list) and custom_systems:
-        sys_block = "\n".join(f"* {s}" for s in custom_systems)
+        sys_block = sys_name_line + "\n".join(f"* {s}" for s in custom_systems)
     else:
-        sys_block = "\n".join(
+        sys_block = sys_name_line + "\n".join(
             [
                 f"* **Macronutrient Distribution ({float(p['nominal_pcf'][0]):.0f}% P : {float(p['nominal_pcf'][1]):.0f}% F : {float(p['nominal_pcf'][2]):.0f}% C):** สัดส่วนพลังงานตามข้อกำหนดฉลากผลิตภัณฑ์",
                 f"* **Protein ({float(p['nominal_pcf'][0]):.0f}% Energy = {p_num:.2f} g / 1,000 kcal):** แหล่งโปรตีนหลักตามสูตรตำรับ",
@@ -394,6 +441,7 @@ def generate_set2_markdown(product: Dict[str, Any], output_path: Path) -> None:
                 f"* **Carbohydrate ({float(p['nominal_pcf'][2]):.0f}% Energy = {c_num:.2f} g / 1,000 kcal):** แหล่งพลังงานหลักจากคาร์โบไฮเดรต",
             ]
         )
+    sec_label = _secondary_col_label(p)
 
     content = f"""# ข้อมูลส่วนประกอบและสารอาหารฉบับเฉพาะต่อ 1,000 กิโลแคลอรี
 ## {p['trade_th']} ({p['trade_en']})
@@ -429,7 +477,7 @@ def generate_set2_markdown(product: Dict[str, Any], output_path: Path) -> None:
 
 ### 4. ตารางสารอาหารฉบับสมบูรณ์ต่อ 1,000 กิโลแคลอรี (Full Nutrition Facts per 1,000 kcal)
 
-| ลำดับ | รายการสารอาหาร | หน่วย | ต่อ {base_val:.0f} {base_unit} | ต่อ {serv_size:.1f} {serv_unit} | **ต่อ 1,000 kcal (คำนวณ)** |
+| ลำดับ | รายการสารอาหาร | หน่วย | ต่อ {base_val:.0f} {base_unit} | {sec_label} | **ต่อ 1,000 kcal (คำนวณ)** |
 |:---:|:---|:---:|:---:|:---:|:---:|
 {nut_table}
 
@@ -569,12 +617,13 @@ def _build_product_sheet(ws: Any, product: Dict[str, Any], styles: Dict[str, Any
     nut_sec_r = tot_ing_r + 2
     ws.cell(nut_sec_r, 1, "3. ตารางข้อมูลโภชนาการฉบับเต็มและการคำนวณต่อ 1,000 กิโลแคลอรี (Full Nutrition Facts)").font = styles["section"]
     nut_hdr_r = nut_sec_r + 1
+    sec_label = _secondary_col_label(p)
     nut_headers = [
         "ลำดับ",
         "รายการสารอาหาร",
         "หน่วย",
         f"ต่อ {base_val:.0f} {base_unit}",
-        f"ต่อ 1 หน่วยบริโภค ({serv_size:.1f} {serv_unit})",
+        sec_label,
         "ต่อ 1,000 kcal (คำนวณ)",
     ]
     for c_idx, h in enumerate(nut_headers, 1):
@@ -583,6 +632,15 @@ def _build_product_sheet(ws: Any, product: Dict[str, Any], styles: Dict[str, Any
         cell.fill = styles["fill_hdr"]
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
         cell.border = styles["border_hdr"]
+
+    sec_kcal = p.get("secondary_kcal")
+    sec_val = p.get("secondary_value")
+    if sec_kcal:
+        sec_formula_tpl = f"=ROUND(D{{row}}*({float(sec_kcal)}/$B${r_base_kcal}), 2)"
+    elif sec_val:
+        sec_formula_tpl = f"=ROUND(D{{row}}*({float(sec_val)}/$B${r_base_val}), 2)"
+    else:
+        sec_formula_tpl = f"=ROUND(D{{row}}*($B${r_serv_size}/$B${r_base_val}), 2)"
 
     cur_r = nut_hdr_r + 1
     r_energy = r_p = r_c = r_f = None
@@ -594,7 +652,7 @@ def _build_product_sheet(ws: Any, product: Dict[str, Any], styles: Dict[str, Any
         c4 = ws.cell(cur_r, 4, float(v_base) if v_base is not None else 0.0)
         c4.alignment = Alignment(horizontal="right", vertical="center")
         c4.number_format = "#,##0.00"
-        c5 = ws.cell(cur_r, 5, f"=ROUND(D{cur_r}*($B${r_serv_size}/$B${r_base_val}), 2)")
+        c5 = ws.cell(cur_r, 5, sec_formula_tpl.format(row=cur_r))
         c5.alignment = Alignment(horizontal="right", vertical="center")
         c5.number_format = "#,##0.00"
         c6 = ws.cell(cur_r, 6, f"=ROUND(D{cur_r}*$B${r_scale_base}, 2)")
@@ -607,7 +665,12 @@ def _build_product_sheet(ws: Any, product: Dict[str, Any], styles: Dict[str, Any
                 ws.cell(cur_r, c).fill = styles["fill_zebra"]
 
         canon = canonicalize_nutrient_name(str(name))
-        if r_energy is None and ("พลังงาน" in str(name) or "energy" in str(name).lower()) and "จากไขมัน" not in str(name):
+        if (
+            r_energy is None
+            and ("พลังงาน" in str(name) or "energy" in str(name).lower())
+            and "จากไขมัน" not in str(name)
+            and "kcal" in str(unit).lower()
+        ):
             r_energy = cur_r
         elif r_p is None and canon == "protein":
             r_p = cur_r
@@ -711,15 +774,82 @@ def _build_product_sheet(ws: Any, product: Dict[str, Any], styles: Dict[str, Any
 
 
 def generate_standalone_excel(
-    product: Dict[str, Any],
+    product_or_group: Dict[str, Any] | List[Dict[str, Any]],
     output_path: Path,
     font_name: str = "TH Sarabun New",
 ) -> None:
-    """Generate Standalone Product Excel workbook."""
+    """
+    Generate Standalone Product Excel workbook with sheet '00_ภาพรวมผลิตภัณฑ์'
+    followed by one worksheet per product/flavor variant sharing this workbook.
+    """
+    products_group = product_or_group if isinstance(product_or_group, list) else [product_or_group]
     wb = openpyxl.Workbook()
-    ws = wb.active
+    ws_ov = wb.active
+    ws_ov.title = "00_ภาพรวมผลิตภัณฑ์"
+    ws_ov.views.sheetView[0].showGridLines = True
+    ws_ov.freeze_panes = "B5"
     styles = _get_styles(font_name)
-    _build_product_sheet(ws, product, styles)
+
+    coords_map: List[Tuple[Dict[str, Any], str, Dict[str, int]]] = []
+    for p in products_group:
+        sname = _sheet_name(p)
+        ws_prod = wb.create_sheet(title=sname)
+        coords = _build_product_sheet(ws_prod, p, styles)
+        coords_map.append((p, sname, coords))
+
+    title_name = products_group[0]["trade_th"] if len(products_group) == 1 else f"{products_group[0]['trade_en']} ({len(products_group)} สูตร/กลิ่น)"
+    ws_ov.cell(1, 1, f"ภาพรวมผลิตภัณฑ์: {title_name}").font = styles["title"]
+    ws_ov.cell(2, 1, "สรุปพารามิเตอร์ฐานและสัดส่วนพลังงานต่อ 1,000 กิโลแคลอรี (สูตรไดนามิก 100%)").font = styles["subtitle"]
+
+    ov_headers = [
+        "รหัส/ชีต",
+        "ชื่อผลิตภัณฑ์",
+        "ชนิดสูตร",
+        "พลังงาน/ฐาน (kcal)",
+        "ขนาด 1 หน่วยบริโภค",
+        "พลังงาน/หน่วยบริโภค (kcal)",
+        "ปริมาณต่อ 1,000 kcal",
+        "%P จริง",
+        "%C จริง",
+        "%F จริง",
+    ]
+    for c_idx, h in enumerate(ov_headers, 1):
+        cell = ws_ov.cell(4, c_idx, h)
+        cell.font = styles["hdr"]
+        cell.fill = styles["fill_hdr"]
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.border = styles["border_hdr"]
+
+    for idx, (p, sname, cr) in enumerate(coords_map):
+        r = 5 + idx
+        t_lbl = "น้ำพร้อมดื่ม" if p["base_type"] == "rtd_liquid" else "ผงชง"
+        vals = [
+            sname,
+            p["trade_th"],
+            t_lbl,
+            f"=ROUND('{sname}'!B{cr['row_base_kcal']}, 2)",
+            f"=ROUND('{sname}'!B{cr['row_serving_size']}, 2)",
+            f"=ROUND('{sname}'!B{cr['row_serving_kcal']}, 2)",
+            f"=ROUND('{sname}'!B{cr['row_qty_1000']}, 2)",
+            f"=ROUND('{sname}'!E{cr['row_mac_p']}, 2)",
+            f"=ROUND('{sname}'!E{cr['row_mac_c']}, 2)",
+            f"=ROUND('{sname}'!E{cr['row_mac_f']}, 2)",
+        ]
+        for c_idx, v in enumerate(vals, 1):
+            cell = ws_ov.cell(r, c_idx, v)
+            cell.font = styles["bold"] if c_idx == 1 else styles["data"]
+            cell.border = styles["border_data"]
+            if idx % 2 == 1:
+                cell.fill = styles["fill_zebra"]
+            if c_idx in (1, 3):
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+            elif c_idx == 2:
+                cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+            else:
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+                cell.number_format = "#,##0.00"
+    _autofit_columns(ws_ov, min_col=1, max_col=len(ov_headers))
+
     output_path.parent.mkdir(parents=True, exist_ok=True)
     wb.save(str(output_path))
 
@@ -887,10 +1017,10 @@ def generate_brand_readme(
     rows = []
     for idx, p in enumerate(products, 1):
         folder = str(p["folder"]).strip("/")
-        pid = p["id"]
-        s1_rel = f"{folder}/01_{pid}_Label.md"
-        s2_rel = f"{folder}/02_{pid}_Ingredients_Nutrition_1000kcal.md"
-        xl_rel = f"{folder}/{pid}_Nutrition_1000kcal.xlsx"
+        s1_name, s2_name, xl_name = _filenames(p)
+        s1_rel = f"{folder}/{s1_name}"
+        s2_rel = f"{folder}/{s2_name}"
+        xl_rel = f"{folder}/{xl_name}"
         p_type = "น้ำพร้อมดื่ม" if p["base_type"] == "rtd_liquid" else "ผงชง"
         pcf = f"{float(p['nominal_pcf'][0]):.0f}:{float(p['nominal_pcf'][1]):.0f}:{float(p['nominal_pcf'][2]):.0f}"
         rows.append(
@@ -931,24 +1061,29 @@ def build_brand_deliverables(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     created_files: List[Path] = []
+    excel_groups: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+
     for p in products:
-        pid = str(p["id"])
         p_dir = out_dir / p["folder"]
         p_dir.mkdir(parents=True, exist_ok=True)
 
-        set1_path = p_dir / f"01_{pid}_Label.md"
-        set2_path = p_dir / f"02_{pid}_Ingredients_Nutrition_1000kcal.md"
-        standalone_path = p_dir / f"{pid}_Nutrition_1000kcal.xlsx"
+        s1_name, s2_name, xl_name = _filenames(p)
+        set1_path = p_dir / s1_name
+        set2_path = p_dir / s2_name
 
         generate_set1_markdown(p, set1_path)
         generate_set2_markdown(p, set2_path)
-        generate_standalone_excel(p, standalone_path, font_name=font_name)
+        process_set2_markdown(set2_path, nutrient_forms=p.get("nutrient_forms"))
+        created_files.extend([set1_path, set2_path])
 
-        n_forms = p.get("nutrient_forms")
-        process_set2_markdown(set2_path, nutrient_forms=n_forms)
-        process_excel_workbook(standalone_path, font_name=font_name, nutrient_forms=n_forms)
+        excel_groups.setdefault((str(p["folder"]), xl_name), []).append(p)
 
-        created_files.extend([set1_path, set2_path, standalone_path])
+    for (folder, xl_name), group_products in excel_groups.items():
+        standalone_path = out_dir / folder / xl_name
+        generate_standalone_excel(group_products, standalone_path, font_name=font_name)
+        g_forms = group_products[0].get("nutrient_forms") if len(group_products) == 1 else None
+        process_excel_workbook(standalone_path, font_name=font_name, nutrient_forms=g_forms)
+        created_files.append(standalone_path)
 
     master_path = out_dir / meta["master_excel"]
     generate_master_excel(meta, products, master_path, font_name=font_name)

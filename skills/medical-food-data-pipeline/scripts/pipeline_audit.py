@@ -42,31 +42,44 @@ _EXCEL_ERROR_TOKENS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!")
 
 def load_canonical_products(data_py_path: str | Path) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     """
-    Dynamically import data.py module and validate BRAND_META and PRODUCTS contract.
+    Dynamically load canonical BRAND_META and PRODUCTS from a .py or .json brand data file.
 
-    Raises ValueError if the module does not conform to the canonical schema.
+    Raises ValueError if the file does not conform to the canonical schema contract.
     """
     p_path = Path(data_py_path).resolve()
     if not p_path.is_file():
         raise FileNotFoundError(f"Canonical data file not found: {p_path}")
 
-    spec = importlib.util.spec_from_file_location("brand_data_module", str(p_path))
-    if spec is None or spec.loader is None:
-        raise ValueError(f"Unable to load Python module from {p_path}")
+    suffix = p_path.suffix.lower()
+    if suffix == ".json":
+        try:
+            raw = json.loads(p_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ValueError(f"Error parsing JSON module {p_path}: {exc}") from exc
+        if not isinstance(raw, dict):
+            raise ValueError("JSON brand data root must be an object")
+        brand_meta = raw.get("BRAND_META") if "BRAND_META" in raw else raw.get("brand_meta")
+        products = raw.get("PRODUCTS") if "PRODUCTS" in raw else raw.get("products")
+    else:
+        spec = importlib.util.spec_from_file_location("brand_data_module", str(p_path))
+        if spec is None or spec.loader is None:
+            raise ValueError(f"Unable to load Python module from {p_path}")
 
-    mod = importlib.util.module_from_spec(spec)
-    try:
-        spec.loader.exec_module(mod)
-    except Exception as exc:
-        raise ValueError(f"Error executing module {p_path}: {exc}") from exc
+        mod = importlib.util.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(mod)
+        except Exception as exc:
+            raise ValueError(f"Error executing module {p_path}: {exc}") from exc
+        brand_meta = getattr(mod, "BRAND_META", None)
+        products = getattr(mod, "PRODUCTS", None)
 
-    if not hasattr(mod, "BRAND_META") or not isinstance(mod.BRAND_META, dict):
+    if not isinstance(brand_meta, dict):
         raise ValueError("Missing or invalid 'BRAND_META' dict in data module")
 
-    if not hasattr(mod, "PRODUCTS") or not isinstance(mod.PRODUCTS, list) or len(mod.PRODUCTS) == 0:
+    if not isinstance(products, list) or len(products) == 0:
         raise ValueError("Missing or empty 'PRODUCTS' list in data module")
 
-    for idx, prod in enumerate(mod.PRODUCTS):
+    for idx, prod in enumerate(products):
         if not isinstance(prod, dict):
             raise ValueError(f"Item at index {idx} in PRODUCTS is not a dict")
         if not prod.get("id"):
@@ -96,7 +109,7 @@ def load_canonical_products(data_py_path: str | Path) -> Tuple[Dict[str, Any], L
             if not isinstance(nutrient_forms, dict):
                 raise ValueError(f"Product '{prod.get('id')}' 'nutrient_forms' must be a dict")
 
-    return mod.BRAND_META, mod.PRODUCTS
+    return brand_meta, products
 
 
 def _product_ingredients_text(p: Dict[str, Any]) -> str:
@@ -146,7 +159,11 @@ def audit_products(
         p_id = p.get("id", "Unknown")
         expected_ratio: Optional[float] = None
         serving_size = p.get("serving_size") if p.get("serving_size") is not None else p.get("serving_g")
-        if p.get("base_value") and serving_size and float(p["base_value"]) > 0:
+        if p.get("secondary_kcal") and p.get("base_kcal") and float(p["base_kcal"]) > 0:
+            expected_ratio = float(p["secondary_kcal"]) / float(p["base_kcal"])
+        elif p.get("secondary_value") and p.get("base_value") and float(p["base_value"]) > 0:
+            expected_ratio = float(p["secondary_value"]) / float(p["base_value"])
+        elif p.get("base_value") and serving_size and float(p["base_value"]) > 0:
             expected_ratio = float(serving_size) / float(p["base_value"])
         elif p.get("base_kcal") and p.get("serving_kcal") and float(p["base_kcal"]) > 0:
             expected_ratio = float(p["serving_kcal"]) / float(p["base_kcal"])
@@ -204,9 +221,23 @@ def audit_products(
             calc_net = 4.0 * p_val + 9.0 * f_val + 4.0 * max(0.0, c_val - fiber_num) + 2.0 * fiber_num
             candidates = [calc_gross, calc_net]
 
-            # Specialized formulas with MCT (8.3 kcal/g) or polyols/maltitol (~2.4 kcal/g)
+            # Specialized formulas with MCT (8.3 kcal/g), polyols/maltitol (~2.4 kcal/g), or fermentable fibers
             ing_low = _product_ingredients_text(p).lower()
-            if "mct" in ing_low or "maltitol" in ing_low or "มอลทิทอล" in ing_low or "polydextrose" in ing_low:
+            if any(
+                kw in ing_low
+                for kw in (
+                    "mct",
+                    "maltitol",
+                    "มอลทิทอล",
+                    "polydextrose",
+                    "inulin",
+                    "isomaltulose",
+                    "sucromalt",
+                    "fos",
+                    "ใยอาหาร",
+                    "fiber",
+                )
+            ):
                 calc_special = 4.0 * p_val + 8.3 * f_val + 4.0 * max(0.0, c_val - fiber_num) + 2.0 * fiber_num
                 candidates.append(calc_special)
 
@@ -350,10 +381,14 @@ def audit_products(
             continue
 
         # Set 1 Markdown verification (strict mode enforces clinical contraindications)
-        set1_files = sorted(p_dir.glob("01_*.md"))
+        if p.get("set1_file"):
+            s1_cand = p_dir / str(p["set1_file"])
+            set1_files = [s1_cand] if s1_cand.is_file() else []
+        else:
+            set1_files = sorted(p_dir.glob("01_*.md"))
         if strict:
             if not set1_files:
-                parity_errors.append(f"[{p_id}] Missing Set 1 Label Markdown (01_*.md) in {p_dir}")
+                parity_errors.append(f"[{p_id}] Missing Set 1 Label Markdown ({p.get('set1_file') or '01_*.md'}) in {p_dir}")
             else:
                 for s1 in set1_files:
                     try:
@@ -366,10 +401,14 @@ def audit_products(
                     except Exception as exc:
                         parity_errors.append(f"[{p_id}] Error reading Set 1 Markdown {s1.name}: {exc}")
 
-        # Set 2 Markdown verification (all 02_*.md files for multi-flavor safety)
-        md_files = sorted(p_dir.glob("02_*.md"))
+        # Set 2 Markdown verification (explicit file override or all 02_*.md files)
+        if p.get("set2_file"):
+            s2_cand = p_dir / str(p["set2_file"])
+            md_files = [s2_cand] if s2_cand.is_file() else []
+        else:
+            md_files = sorted(p_dir.glob("02_*.md"))
         if not md_files:
-            parity_errors.append(f"[{p_id}] Missing Set 2 Markdown (02_*.md) in {p_dir}")
+            parity_errors.append(f"[{p_id}] Missing Set 2 Markdown ({p.get('set2_file') or '02_*.md'}) in {p_dir}")
         else:
             for md_f in md_files:
                 try:
@@ -384,10 +423,14 @@ def audit_products(
                 except Exception as exc:
                     parity_errors.append(f"[{p_id}] Error reading Markdown file {md_f.name}: {exc}")
 
-        # Standalone Excel verification (all workbooks in product folder)
-        xlsx_files = sorted([f for f in p_dir.glob("*_Nutrition_1000kcal.xlsx") if not f.name.startswith("~$")])
+        # Standalone Excel verification (explicit file override or all workbooks in product folder)
+        if p.get("standalone_excel"):
+            xf_cand = p_dir / str(p["standalone_excel"])
+            xlsx_files = [xf_cand] if xf_cand.is_file() else []
+        else:
+            xlsx_files = sorted([f for f in p_dir.glob("*_Nutrition_1000kcal.xlsx") if not f.name.startswith("~$")])
         if not xlsx_files:
-            parity_errors.append(f"[{p_id}] Missing *_Nutrition_1000kcal.xlsx in {p_dir}")
+            parity_errors.append(f"[{p_id}] Missing {p.get('standalone_excel') or '*_Nutrition_1000kcal.xlsx'} in {p_dir}")
         else:
             for xf in xlsx_files:
                 try:

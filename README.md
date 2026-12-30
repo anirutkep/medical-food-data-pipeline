@@ -2,7 +2,7 @@
 *(ระบบสกัดและประมวลผลข้อมูลอาหารทางการแพทย์และสารอาหารทางสายให้อาหาร)*
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version: 0.3.0](https://img.shields.io/badge/Version-0.3.0-informational.svg)](pyproject.toml)
+[![Version: 0.4.0](https://img.shields.io/badge/Version-0.4.0-informational.svg)](pyproject.toml)
 [![Python: >=3.10](https://img.shields.io/badge/Python-3.10%2B-brightgreen.svg)](https://www.python.org/)
 [![Thai FDA: MOPH 445](https://img.shields.io/badge/Thai%20FDA-MOPH%20Notification%20445-orange.svg)](https://www.moph.go.th/)
 
