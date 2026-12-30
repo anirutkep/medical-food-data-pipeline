@@ -3,9 +3,10 @@
 """
 Cross-Platform Hybrid OCR & Dual-Pass Verification Tool.
 
-Extracts text tokens with bounding boxes from nutrition label photographs,
-groups them into horizontal Y-bands, sorts columns left-to-right, and performs
-dual-pass numeric verification against Pass 1 JSON or canonical brand data.py.
+Extracts text tokens with bounding boxes and confidence scores from nutrition label
+photographs, optionally compensates for baseline tilt (deskew), groups tokens into
+horizontal Y-bands, sorts columns left-to-right, and performs row-aligned semantic
+dual-pass verification against Pass 1 JSON or canonical brand data.py.
 
 Supported Backends:
   - 'vision'      : macOS native Apple Vision (VNRecognizeTextRequest)
@@ -19,60 +20,156 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections import Counter
 import importlib.util
 import json
 import os
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+try:
+    from unit_normalizer import canonicalize_nutrient_name
+except ImportError:  # pragma: no cover - fallback when run standalone without sibling module
+    canonicalize_nutrient_name = None  # type: ignore
+
+
+_THAI_DIGIT_TRANS = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
+_NUMBER_RE = re.compile(r"(?<![-\d])\d+(?:,\d{3})*(?:\.\d+)?(?![-\d])")
+
+
+def normalize_thai_digits(text: str) -> str:
+    """Convert Thai numerals (๐-๙) to ASCII digits (0-9)."""
+    return text.translate(_THAI_DIGIT_TRANS)
+
+
+def _extract_numbers_from_text(text: str) -> List[float]:
+    """Extract numeric values from a text token (supporting Thai digits, skipping hyphenated codes)."""
+    norm = normalize_thai_digits(text)
+    out: List[float] = []
+    for m in _NUMBER_RE.findall(norm):
+        try:
+            out.append(float(m.replace(",", "")))
+        except ValueError:
+            pass
+    return out
+
+
+def _estimate_tilt_slope(points: Sequence[Tuple[float, float]]) -> float:
+    """
+    Estimate slight page/can tilt slope (dy/dx) from horizontal token pairs.
+
+    Returns median slope clamped to [-0.15, 0.15] (~±8.5°), or 0.0 if insufficient pairs.
+    """
+    if len(points) < 4:
+        return 0.0
+    slopes: List[float] = []
+    n = len(points)
+    for i in range(n):
+        yi, xi = points[i]
+        for j in range(i + 1, n):
+            yj, xj = points[j]
+            dx = xj - xi
+            if abs(dx) < 0.18:
+                continue
+            dy = yj - yi
+            slope = dy / dx
+            if abs(slope) <= 0.15 and abs(dy) <= 0.06:
+                slopes.append(slope)
+    if len(slopes) < 2:
+        return 0.0
+    return statistics.median(slopes)
 
 
 def group_tokens_by_y(
-    tokens: List[Tuple[float, float, str]],
+    tokens: Sequence[Tuple[Any, ...]],
     y_thresh: float = 0.012,
+    deskew: bool = False,
+    low_conf_threshold: float = 0.85,
 ) -> List[Dict[str, Any]]:
     """
     Group OCR text observations by vertical (Y-coordinate) row bands.
 
     Parameters:
-      tokens: List of (yc, xc, text) tuples where:
-              yc: normalized Y center (0.0 = bottom, 1.0 = top)
-              xc: normalized X left (0.0 .. 1.0)
-              text: recognized string token
-      y_thresh: normalized vertical band threshold (default 0.012)
+      tokens: Sequence of tuples:
+              - (yc, xc, text)
+              - (yc, xc, text, confidence)
+              - (yc, xc, text, confidence, box_height)
+              where yc is normalized Y center (0.0 = bottom, 1.0 = top)
+              and xc is normalized X left (0.0 .. 1.0).
+      y_thresh: Normalized vertical band threshold (default 0.012).
+                If <= 0 and box heights are provided, uses 0.65 * median(box_height).
+      deskew: If True, estimates slight baseline tilt (dy/dx) and adjusts yc before grouping.
+      low_conf_threshold: Confidence threshold below which a row is flagged low_confidence.
 
     Returns:
-      List of dicts: {"y": round(avg_y, 4), "columns": List[str], "numbers": List[float]}
-      sorted top-to-bottom, columns left-to-right.
+      List of dicts sorted top-to-bottom, columns left-to-right:
+        {"y": round(avg_y, 4), "columns": List[str], "numbers": List[float]}
+      When token confidence is provided, also includes:
+        "min_confidence": float, "low_confidence": bool
     """
     if not tokens:
         return []
 
-    # Sort top-to-bottom (-yc), then left-to-right (xc)
-    sorted_tokens = sorted(tokens, key=lambda item: (-item[0], item[1]))
+    parsed: List[Tuple[float, float, str, Optional[float], Optional[float]]] = []
+    heights: List[float] = []
+    for item in tokens:
+        yc = float(item[0])
+        xc = float(item[1])
+        text = str(item[2])
+        conf = float(item[3]) if len(item) >= 4 and item[3] is not None else None
+        bh = float(item[4]) if len(item) >= 5 and item[4] is not None else None
+        if bh is not None and bh > 0:
+            heights.append(bh)
+        parsed.append((yc, xc, text, conf, bh))
 
-    grouped: List[List[Tuple[float, float, str]]] = []
-    for yc, xc, text in sorted_tokens:
-        if grouped and abs(yc - grouped[-1][0][0]) <= y_thresh:
-            grouped[-1].append((yc, xc, text))
+    slope = _estimate_tilt_slope([(p[0], p[1]) for p in parsed]) if deskew else 0.0
+
+    effective_thresh = y_thresh
+    if effective_thresh <= 0:
+        if heights:
+            effective_thresh = max(0.008, 0.65 * statistics.median(heights))
         else:
-            grouped.append([(yc, xc, text)])
+            effective_thresh = 0.012
+
+    adjusted: List[Tuple[float, float, float, str, Optional[float]]] = [
+        (yc - slope * (xc - 0.5), yc, xc, text, conf)
+        for yc, xc, text, conf, _bh in parsed
+    ]
+
+    # Sort top-to-bottom (-y_adj), then left-to-right (xc)
+    adjusted.sort(key=lambda item: (-item[0], item[2]))
+
+    grouped: List[List[Tuple[float, float, float, str, Optional[float]]]] = []
+    for entry in adjusted:
+        if grouped and abs(entry[0] - grouped[-1][0][0]) <= effective_thresh:
+            grouped[-1].append(entry)
+        else:
+            grouped.append([entry])
 
     rows: List[Dict[str, Any]] = []
     for band in grouped:
-        # Sort columns left-to-right
-        band.sort(key=lambda item: item[1])
-        avg_y = sum(item[0] for item in band) / len(band)
-        cols = [item[2] for item in band]
-        nums = [
-            float(m.replace(",", ""))
-            for col in cols
-            for m in re.findall(r"\b\d+(?:,\d{3})*(?:\.\d+)?\b", col)
-        ]
-        rows.append({"y": round(avg_y, 4), "columns": cols, "numbers": nums})
+        band.sort(key=lambda item: item[2])
+        avg_y = sum(item[1] for item in band) / len(band)
+        cols = [item[3] for item in band]
+        nums = [n for col in cols for n in _extract_numbers_from_text(col)]
+        row_obj: Dict[str, Any] = {"y": round(avg_y, 4), "columns": cols, "numbers": nums}
+
+        confs = [item[4] for item in band if item[4] is not None]
+        if confs:
+            min_c = round(min(confs), 3)
+            row_obj["min_confidence"] = min_c
+            row_obj["low_confidence"] = min_c < low_conf_threshold
+
+        rows.append(row_obj)
     return rows
 
 
@@ -88,9 +185,11 @@ def _run_winrt_ocr(
     image_path: str | Path,
     y_thresh: float = 0.012,
     languages: Optional[List[str]] = None,
+    deskew: bool = False,
 ) -> List[Dict[str, Any]]:
     """
     Execute native Windows WinRT OCR via PowerShell -EncodedCommand with UTF-8 environment variables.
+    Explicitly initializes WinRT OcrEngine with the requested language (e.g. Thai 'th') when present.
     """
     img_path = Path(image_path).expanduser().resolve()
     if not img_path.exists():
@@ -112,21 +211,22 @@ try {
     [Windows.Media.Ocr.OcrEngine, Windows.Foundation.UniversalApiContract, ContentType=WindowsRuntime] | Out-Null
     [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation.UniversalApiContract, ContentType=WindowsRuntime] | Out-Null
     [Windows.Storage.StorageFile, Windows.Foundation.UniversalApiContract, ContentType=WindowsRuntime] | Out-Null
+    [Windows.Globalization.Language, Windows.Foundation.UniversalApiContract, ContentType=WindowsRuntime] | Out-Null
 } catch {
     Write-Output '{"error": "WINRT_UNAVAILABLE", "message": "Windows WinRT OCR API not available on this system."}'
     exit 0
 }
 
 $availLangs = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages
+$matchedThaiLang = $null
 if ($reqLang -like "*th*") {
-    $foundTh = $false
     foreach ($l in $availLangs) {
         if ($l.LanguageTag -like "th*" -or $l.LanguageTag -eq "th") {
-            $foundTh = $true
+            $matchedThaiLang = $l
             break
         }
     }
-    if (-not $foundTh) {
+    if (-not $matchedThaiLang) {
         Write-Output '{"error": "MISSING_THAI_PACK", "message": "Windows WinRT Thai (th) OCR language pack not installed. Please install Thai OCR via Windows Settings -> Time & Language -> Language -> Thai -> Options -> Optical Character Recognition."}'
         exit 0
     }
@@ -156,7 +256,26 @@ try {
     $bitmapOp = $decoder.GetSoftwareBitmapAsync()
     $bitmap = AwaitOperation $bitmapOp ([Windows.Graphics.Imaging.SoftwareBitmap])
 
-    $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+    $engine = $null
+    if ($matchedThaiLang) {
+        $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($matchedThaiLang)
+    }
+    if (-not $engine) {
+        foreach ($tag in ($reqLang -split ",")) {
+            $t = $tag.Trim()
+            if (-not $t) { continue }
+            foreach ($l in $availLangs) {
+                if ($l.LanguageTag -eq $t -or $l.LanguageTag -like "$($t.Split('-')[0])*") {
+                    $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($l)
+                    if ($engine) { break }
+                }
+            }
+            if ($engine) { break }
+        }
+    }
+    if (-not $engine) {
+        $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+    }
     if (-not $engine -and $availLangs.Count -gt 0) {
         $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($availLangs[0])
     }
@@ -238,29 +357,29 @@ try {
     if h_img <= 0.0:
         h_img = 1.0
 
-    tokens: List[Tuple[float, float, str]] = []
+    tokens: List[Tuple[float, float, str, Optional[float], float]] = []
     for word in payload.get("words", []):
         x = float(word.get("x", 0.0))
         y = float(word.get("y", 0.0))
-        w = float(word.get("w", 0.0))
         h = float(word.get("h", 0.0))
         text = str(word.get("text", "")).strip()
         if text:
             # Normalized bottom-left matching Apple Vision coordinates
             yc = 1.0 - (y + h / 2.0) / h_img
             xc = x / w_img
-            tokens.append((yc, xc, text))
+            tokens.append((yc, xc, text, None, h / h_img))
 
-    return group_tokens_by_y(tokens, y_thresh=y_thresh)
+    return group_tokens_by_y(tokens, y_thresh=y_thresh, deskew=deskew)
 
 
 def _run_vision_ocr(
     image_path: str | Path,
     y_thresh: float = 0.012,
     languages: Optional[List[str]] = None,
+    deskew: bool = False,
 ) -> List[Dict[str, Any]]:
     """
-    Execute macOS Apple Vision OCR (VNRecognizeTextRequest).
+    Execute macOS Apple Vision OCR (VNRecognizeTextRequest) with confidence scores.
     """
     try:
         import Vision  # type: ignore
@@ -286,28 +405,32 @@ def _run_vision_ocr(
     if not ok:
         raise RuntimeError(f"Vision OCR failed for {img_path}: {err}")
 
-    tokens: List[Tuple[float, float, str]] = []
+    tokens: List[Tuple[float, float, str, Optional[float], float]] = []
     for obs in req.results() or []:
         candidates = obs.topCandidates_(1)
         if not candidates:
             continue
+        cand = candidates[0]
         bb = obs.boundingBox()
         yc = float(bb.origin.y + bb.size.height / 2.0)
         xc = float(bb.origin.x)
-        text = str(candidates[0].string()).strip()
+        bh = float(bb.size.height)
+        text = str(cand.string()).strip()
+        conf = float(cand.confidence()) if hasattr(cand, "confidence") else None
         if text:
-            tokens.append((yc, xc, text))
+            tokens.append((yc, xc, text, conf, bh))
 
-    return group_tokens_by_y(tokens, y_thresh=y_thresh)
+    return group_tokens_by_y(tokens, y_thresh=y_thresh, deskew=deskew)
 
 
 def _run_tesseract_ocr(
     image_path: str | Path,
     y_thresh: float = 0.012,
     languages: Optional[List[str]] = None,
+    deskew: bool = False,
 ) -> List[Dict[str, Any]]:
     """
-    Execute Tesseract OCR via pytesseract and Pillow (PIL).
+    Execute Tesseract OCR via pytesseract and Pillow (PIL) with token confidences.
     """
     try:
         import pytesseract  # type: ignore
@@ -337,21 +460,29 @@ def _run_tesseract_ocr(
     except Exception as exc:
         raise RuntimeError(f"Tesseract OCR failed: {exc}") from exc
 
-    tokens: List[Tuple[float, float, str]] = []
+    tokens: List[Tuple[float, float, str, Optional[float], float]] = []
     n_boxes = len(data.get("text", []))
+    confs = data.get("conf", [])
     for i in range(n_boxes):
         text = str(data["text"][i]).strip()
         if not text:
             continue
         x = float(data["left"][i])
         y = float(data["top"][i])
-        w = float(data["width"][i])
         h = float(data["height"][i])
         yc = 1.0 - (y + h / 2.0) / float(img_h)
         xc = x / float(img_w)
-        tokens.append((yc, xc, text))
+        conf_val: Optional[float] = None
+        if i < len(confs):
+            try:
+                c_raw = float(confs[i])
+                if c_raw >= 0:
+                    conf_val = min(max(c_raw / 100.0, 0.0), 1.0)
+            except (ValueError, TypeError):
+                pass
+        tokens.append((yc, xc, text, conf_val, h / float(img_h)))
 
-    return group_tokens_by_y(tokens, y_thresh=y_thresh)
+    return group_tokens_by_y(tokens, y_thresh=y_thresh, deskew=deskew)
 
 
 def extract_rows_from_image(
@@ -359,15 +490,17 @@ def extract_rows_from_image(
     y_thresh: float = 0.012,
     languages: Optional[List[str]] = None,
     backend: str = "auto",
+    deskew: bool = False,
 ) -> Dict[str, Any]:
     """
     Run OCR using the specified or auto-detected backend.
 
     Parameters:
       image_path: Path to label image
-      y_thresh: Vertical band grouping threshold
+      y_thresh: Vertical band grouping threshold (<= 0 enables adaptive box-height threshold)
       languages: Optional list of language tags (e.g. ['th-TH', 'en-US'])
       backend: 'auto', 'vision', 'winrt', 'tesseract', or 'vlm_fallback'
+      deskew: Enable baseline tilt compensation before Y-band grouping
 
     Returns:
       Dict with status, backend, image path, and extracted rows or fallback instructions.
@@ -394,13 +527,13 @@ def extract_rows_from_image(
         last_reason = ""
         if sys.platform == "darwin":
             try:
-                rows = _run_vision_ocr(img_path, y_thresh=y_thresh, languages=languages)
+                rows = _run_vision_ocr(img_path, y_thresh=y_thresh, languages=languages, deskew=deskew)
                 return {"status": "ok", "backend": "vision", "image": str(img_path), "rows": rows}
             except Exception as exc:
                 last_reason = f"Apple Vision failed: {exc}"
         elif sys.platform == "win32":
             try:
-                rows = _run_winrt_ocr(img_path, y_thresh=y_thresh, languages=languages)
+                rows = _run_winrt_ocr(img_path, y_thresh=y_thresh, languages=languages, deskew=deskew)
                 return {"status": "ok", "backend": "winrt", "image": str(img_path), "rows": rows}
             except Exception as exc:
                 last_reason = f"Windows WinRT failed: {exc}"
@@ -409,7 +542,7 @@ def extract_rows_from_image(
 
         # Fallback to Tesseract
         try:
-            rows = _run_tesseract_ocr(img_path, y_thresh=y_thresh, languages=languages)
+            rows = _run_tesseract_ocr(img_path, y_thresh=y_thresh, languages=languages, deskew=deskew)
             return {"status": "ok", "backend": "tesseract", "image": str(img_path), "rows": rows}
         except Exception as exc:
             last_reason += f"; Tesseract failed: {exc}"
@@ -426,21 +559,33 @@ def extract_rows_from_image(
 
     # Explicit backends
     if backend == "vision":
-        rows = _run_vision_ocr(img_path, y_thresh=y_thresh, languages=languages)
+        rows = _run_vision_ocr(img_path, y_thresh=y_thresh, languages=languages, deskew=deskew)
         return {"status": "ok", "backend": "vision", "image": str(img_path), "rows": rows}
     elif backend == "winrt":
-        rows = _run_winrt_ocr(img_path, y_thresh=y_thresh, languages=languages)
+        rows = _run_winrt_ocr(img_path, y_thresh=y_thresh, languages=languages, deskew=deskew)
         return {"status": "ok", "backend": "winrt", "image": str(img_path), "rows": rows}
     elif backend == "tesseract":
-        rows = _run_tesseract_ocr(img_path, y_thresh=y_thresh, languages=languages)
+        rows = _run_tesseract_ocr(img_path, y_thresh=y_thresh, languages=languages, deskew=deskew)
         return {"status": "ok", "backend": "tesseract", "image": str(img_path), "rows": rows}
 
     raise ValueError(f"Unhandled backend: {backend}")
 
 
-def _parse_row_numbers_from_json(data: Any) -> Set[float]:
-    """Parse numeric values from all 3 JSON shapes or raise ValueError."""
-    nums: Set[float] = set()
+def _canonical_row_key(text: str) -> Optional[str]:
+    """Identify a canonical nutrient key (or 'energy') from a row's joined column text."""
+    low = text.strip().lower()
+    if not low:
+        return None
+    if ("พลังงาน" in low or "energy" in low) and "จากไขมัน" not in low and "from fat" not in low:
+        return "energy"
+    if canonicalize_nutrient_name is not None:
+        return canonicalize_nutrient_name(text)
+    return None
+
+
+def _parse_rows_from_json(data: Any) -> List[Dict[str, Any]]:
+    """Parse row dicts from all 3 JSON shapes or raise ValueError."""
+    collected: List[Dict[str, Any]] = []
     found_structure = False
 
     def _extract_from_row_list(row_list: List[Any]) -> None:
@@ -449,11 +594,7 @@ def _parse_row_numbers_from_json(data: Any) -> Set[float]:
         for row in row_list:
             if not isinstance(row, dict):
                 raise ValueError("Expected row entry to be a dict")
-            for n in row.get("numbers", []):
-                try:
-                    nums.add(round(float(n), 3))
-                except (ValueError, TypeError):
-                    pass
+            collected.append(row)
 
     if isinstance(data, list):
         _extract_from_row_list(data)
@@ -463,7 +604,6 @@ def _parse_row_numbers_from_json(data: Any) -> Set[float]:
                 raise ValueError("Expected 'rows' to be a list")
             _extract_from_row_list(data["rows"])
         else:
-            # Mapping {image_path: rows_list | {"rows": rows_list, ...}}
             if not data:
                 found_structure = True
             for k, v in data.items():
@@ -481,13 +621,70 @@ def _parse_row_numbers_from_json(data: Any) -> Set[float]:
     if not found_structure:
         raise ValueError("Could not parse any valid row structures from JSON")
 
+    return collected
+
+
+def _row_numbers(row: Dict[str, Any]) -> List[float]:
+    nums: List[float] = []
+    for n in row.get("numbers", []):
+        try:
+            nums.append(round(float(n), 3))
+        except (ValueError, TypeError):
+            pass
     return nums
 
 
-def compare_with_pass1(rows: List[Dict[str, Any]], pass1_json_path: str | Path) -> List[str]:
-    """
-    Compare OCR-extracted numeric tokens per row against a prior JSON pass.
+def _build_semantic_map_from_rows(rows: List[Dict[str, Any]]) -> Dict[str, List[float]]:
+    mapping: Dict[str, List[float]] = {}
+    for r in rows:
+        cols = r.get("columns") or []
+        key = _canonical_row_key(" ".join(str(c) for c in cols))
+        if key:
+            nums = _row_numbers(r)
+            if nums:
+                mapping.setdefault(key, []).extend(nums)
+    return mapping
 
+
+def _values_match_row(expected_vals: List[float], observed_vals: List[float], rel_tol: float = 0.02) -> bool:
+    """Check whether every expected value appears in observed_vals within tolerance (preserving multiplicity)."""
+    remaining = list(observed_vals)
+    for exp in expected_vals:
+        matched_idx = None
+        for idx, obs in enumerate(remaining):
+            if abs(obs - exp) <= max(0.05, abs(exp) * rel_tol):
+                matched_idx = idx
+                break
+        if matched_idx is None:
+            return False
+        remaining.pop(matched_idx)
+    return True
+
+
+def _compare_multisets(ocr_nums: List[float], ref_nums: List[float], ref_label: str) -> List[str]:
+    """Compare numeric multisets (preserving duplicate counts)."""
+    c_ocr = Counter(ocr_nums)
+    c_ref = Counter(ref_nums)
+    only_ocr = sorted((c_ocr - c_ref).elements())
+    only_ref = sorted((c_ref - c_ocr).elements())
+    diffs: List[str] = []
+    if only_ocr:
+        diffs.append(f"Numbers only in OCR rows: {only_ocr}")
+    if only_ref:
+        diffs.append(f"Numbers only in {ref_label}: {only_ref}")
+    return diffs
+
+
+def compare_with_pass1(
+    rows: List[Dict[str, Any]],
+    pass1_json_path: str | Path,
+    mode: str = "auto",
+) -> List[str]:
+    """
+    Compare OCR-extracted rows against a prior JSON pass.
+
+    Supports row-aligned semantic comparison (catches row-shift swaps when nutrient
+    labels exist on both sides) and multiset numeric comparison (preserves duplicate counts).
     Accepts flat list, top-level dict with 'rows', and format json output mapping.
     """
     json_path = Path(pass1_json_path).expanduser().resolve()
@@ -499,23 +696,25 @@ def compare_with_pass1(rows: List[Dict[str, Any]], pass1_json_path: str | Path) 
     except Exception as exc:
         raise ValueError(f"Failed to load or parse JSON from {json_path}: {exc}") from exc
 
-    ref_nums = _parse_row_numbers_from_json(data)
-    ocr_nums: Set[float] = set()
-    for r in rows:
-        for n in r.get("numbers", []):
-            try:
-                ocr_nums.add(round(float(n), 3))
-            except (ValueError, TypeError):
-                pass
+    ref_rows = _parse_rows_from_json(data)
+    ocr_sem = _build_semantic_map_from_rows(rows)
+    ref_sem = _build_semantic_map_from_rows(ref_rows)
 
-    only_ocr = sorted(ocr_nums - ref_nums)
-    only_ref = sorted(ref_nums - ocr_nums)
-    diffs: List[str] = []
-    if only_ocr:
-        diffs.append(f"Numbers only in OCR pass: {only_ocr}")
-    if only_ref:
-        diffs.append(f"Numbers only in reference pass: {only_ref}")
-    return diffs
+    use_semantic = mode == "semantic" or (mode == "auto" and bool(ocr_sem) and bool(ref_sem))
+    if use_semantic:
+        diffs: List[str] = []
+        for key in sorted(set(ocr_sem) | set(ref_sem)):
+            if key not in ocr_sem:
+                diffs.append(f"[{key}] Missing in OCR pass (expected {ref_sem[key]})")
+            elif key not in ref_sem:
+                diffs.append(f"[{key}] Extra in OCR pass ({ocr_sem[key]})")
+            elif not _values_match_row(ref_sem[key], ocr_sem[key]):
+                diffs.append(f"[{key}] Row mismatch: OCR={ocr_sem[key]} vs Pass1={ref_sem[key]}")
+        return diffs
+
+    ocr_nums = [n for r in rows for n in _row_numbers(r)]
+    ref_nums = [n for r in ref_rows for n in _row_numbers(r)]
+    return _compare_multisets(ocr_nums, ref_nums, "reference pass")
 
 
 def _load_and_validate_data_py(
@@ -565,40 +764,50 @@ def compare_with_data_py(
     rows: List[Dict[str, Any]],
     data_py_path: str | Path,
     product_id: Optional[str] = None,
+    mode: str = "auto",
 ) -> List[str]:
     """
-    Compare OCR-extracted numeric tokens against canonical nutrients in brand data.py.
+    Compare OCR-extracted rows against canonical nutrients in brand data.py.
+
+    In 'auto' (default) and 'semantic' modes, aligns rows by canonical nutrient key to detect
+    row-shift errors (e.g. swapped Calcium/Phosphorus values) and ignore non-nutrient photo noise.
+    Falls back to multiset numeric comparison when OCR rows lack recognizable nutrient names.
     """
     _, target_products = _load_and_validate_data_py(data_py_path, product_id=product_id)
 
-    ref_nums: Set[float] = set()
+    ref_sem: Dict[str, List[float]] = {}
+    ref_nums: List[float] = []
     for prod in target_products:
         for nut in prod["nutrients"]:
             if isinstance(nut, (tuple, list)) and len(nut) >= 4:
-                # 4-tuple: (name, unit, value_base, value_serving)
+                name_str = str(nut[0])
+                key = _canonical_row_key(name_str)
+                vals: List[float] = []
                 for val in (nut[2], nut[3]):
                     if val is not None:
                         try:
-                            ref_nums.add(round(float(val), 3))
+                            rv = round(float(val), 3)
+                            vals.append(rv)
+                            ref_nums.append(rv)
                         except (ValueError, TypeError):
                             pass
+                if key and vals and key not in ref_sem:
+                    ref_sem[key] = vals
 
-    ocr_nums: Set[float] = set()
-    for r in rows:
-        for n in r.get("numbers", []):
-            try:
-                ocr_nums.add(round(float(n), 3))
-            except (ValueError, TypeError):
-                pass
+    ocr_sem = _build_semantic_map_from_rows(rows)
+    use_semantic = mode == "semantic" or (mode == "auto" and bool(ocr_sem) and bool(ref_sem))
 
-    only_ocr = sorted(ocr_nums - ref_nums)
-    only_ref = sorted(ref_nums - ocr_nums)
-    diffs: List[str] = []
-    if only_ocr:
-        diffs.append(f"Numbers only in OCR rows: {only_ocr}")
-    if only_ref:
-        diffs.append(f"Numbers only in data.py: {only_ref}")
-    return diffs
+    if use_semantic:
+        diffs: List[str] = []
+        for key, exp_vals in sorted(ref_sem.items()):
+            if key not in ocr_sem:
+                diffs.append(f"[{key}] Missing in OCR rows (expected {exp_vals})")
+            elif not _values_match_row(exp_vals, ocr_sem[key]):
+                diffs.append(f"[{key}] Row mismatch: OCR={ocr_sem[key]} vs data.py={exp_vals}")
+        return diffs
+
+    ocr_nums = [n for r in rows for n in _row_numbers(r)]
+    return _compare_multisets(ocr_nums, ref_nums, "data.py")
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -611,7 +820,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--y-thresh",
         type=float,
         default=0.012,
-        help="Normalized Y-band threshold (default: 0.012)",
+        help="Normalized Y-band threshold (default: 0.012; <= 0 for adaptive box-height mode)",
+    )
+    parser.add_argument(
+        "--deskew",
+        action="store_true",
+        help="Estimate and compensate slight baseline tilt before Y-band row grouping",
     )
     parser.add_argument(
         "--backend",
@@ -631,11 +845,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument(
         "--compare-json",
-        help="Optional JSON file from Pass 1 for dual-pass numeric diff",
+        help="Optional JSON file from Pass 1 for dual-pass diff",
     )
     parser.add_argument(
         "--data-py",
-        help="Optional canonical brand data.py file for dual-pass numeric diff",
+        help="Optional canonical brand data.py file for dual-pass diff",
+    )
+    parser.add_argument(
+        "--compare-mode",
+        choices=("auto", "semantic", "numeric"),
+        default="auto",
+        help="Comparison strategy for --compare-json / --data-py (default: auto)",
     )
     parser.add_argument(
         "--product-id",
@@ -654,7 +874,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 1
         try:
             raw_data = json.loads(cmp_path.read_text(encoding="utf-8"))
-            _parse_row_numbers_from_json(raw_data)
+            _parse_rows_from_json(raw_data)
         except Exception as exc:
             print(f"Error: Invalid --compare-json file: {exc}", file=sys.stderr)
             return 1
@@ -676,6 +896,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 y_thresh=args.y_thresh,
                 languages=languages,
                 backend=args.backend,
+                deskew=args.deskew,
             )
         except (FileNotFoundError, RuntimeError, ValueError) as exc:
             print(f"Error processing {img}: {exc}", file=sys.stderr)
@@ -692,7 +913,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             else:
                 print(f"=== {img} ({len(rows)} rows, backend={res.get('backend')}) ===")
                 for r in rows:
-                    print(f"[y={r['y']:.3f}] " + " | ".join(r["columns"]))
+                    flag = f" [LOW_CONF={r['min_confidence']:.2f}]" if r.get("low_confidence") else ""
+                    print(f"[y={r['y']:.3f}]{flag} " + " | ".join(r["columns"]))
         elif args.format == "markdown":
             if res.get("status") == "vlm_fallback":
                 print(f"### {Path(img).name} (VLM Fallback)")
@@ -702,30 +924,36 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print("| Y | Columns |")
                 print("| :---: | :--- |")
                 for r in rows:
-                    print(f"| {r['y']:.3f} | " + " / ".join(r["columns"]) + " |")
+                    flag = f" ⚠️({r['min_confidence']:.2f})" if r.get("low_confidence") else ""
+                    print(f"| {r['y']:.3f} | " + " / ".join(r["columns"]) + f"{flag} |")
 
         # Compare operations (only on successfully extracted rows)
         if res.get("status") == "ok":
             if args.compare_json:
                 try:
-                    diffs = compare_with_pass1(rows, args.compare_json)
+                    diffs = compare_with_pass1(rows, args.compare_json, mode=args.compare_mode)
                     if diffs:
                         print(f"DUAL-PASS DIFF for {img}: " + "; ".join(diffs), file=sys.stderr)
                         has_failure = True
                     else:
-                        print(f"DUAL-PASS MATCH for {img}: 100% numeric overlap")
+                        print(f"DUAL-PASS MATCH for {img}: 100% row/numeric match")
                 except Exception as exc:
                     print(f"Error during --compare-json: {exc}", file=sys.stderr)
                     has_failure = True
 
             if args.data_py:
                 try:
-                    diffs = compare_with_data_py(rows, args.data_py, product_id=args.product_id)
+                    diffs = compare_with_data_py(
+                        rows,
+                        args.data_py,
+                        product_id=args.product_id,
+                        mode=args.compare_mode,
+                    )
                     if diffs:
                         print(f"DATA-PY DIFF for {img}: " + "; ".join(diffs), file=sys.stderr)
                         has_failure = True
                     else:
-                        print(f"DATA-PY MATCH for {img}: 100% numeric overlap")
+                        print(f"DATA-PY MATCH for {img}: 100% row/numeric match")
                 except Exception as exc:
                     print(f"Error during --data-py: {exc}", file=sys.stderr)
                     has_failure = True

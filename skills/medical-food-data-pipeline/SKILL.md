@@ -21,6 +21,20 @@ description: >-
 
 ---
 
+## 0. แผนผังเลือกขั้นตอนแบบรวดเร็ว (Quick Decision Tree)
+
+| ประเภทบรรจุภัณฑ์ / ฉลาก | `base_type` ใน SSOT | สูตรฐาน & ข้อควรระวังสำคัญ |
+|:---|:---:|:---|
+| **ผงชง ฐาน 100g** (กระป๋อง/ถุงฟอยล์) | `"powder"` | `base_value = 100.0`, ผง/1,000 kcal = `(1,000 / base_kcal) * 100` |
+| **ผงชง ฐาน 1 หน่วยบริโภค** (Serving-based) | `"powder"` | ระบุ `serving_g`, `serving_kcal`; คำนวณพลังงานต่อ 100g ด้วยสูตร `=ROUND(B_srv_kcal*(100/B_srv_g), 2)` |
+| **ผงบรรจุหลายซอง** (Multi-pack Sachet) | `"powder"` | ระบุ `sachet_count` และ `sachet_g` เพื่อให้น้ำหนักสุทธิรวม = `จำนวนซอง × น้ำหนักต่อซอง` |
+| **สูตรน้ำพร้อมดื่ม** (RTD Liquid Box/Bottle) | `"rtd_liquid"` | `base_value` และ `serving_size` เป็น `mL`, ปริมาตร/1,000 kcal = `(1,000 / base_kcal) * base_value` |
+| **หลายกลิ่น/หลายสูตรในโฟลเดอร์เดียว** | ตามรูปแบบจริง | แยกไฟล์ Set 1/Set 2 และ `id` (ไม่เกิน 31 ตัวอักษรสำหรับชื่อชีต Excel) ต่อ 1 กลิ่นเสมอ |
+
+> อ้างอิงตาราง 33 สารอาหารและค่าแปลงหน่วยตามประกาศ สธ. ฉบับที่ 445 ฉบับเต็มได้ที่ `<skill_dir>/references/moph_445_rules.md`
+
+---
+
 ## 1. เกณฑ์และสูตรคณิตศาสตร์มาตรฐาน (Core Mathematical Invariants)
 
 ทุกขั้นตอนการคำนวณต้องยึดหลักเกณฑ์และสูตรทางคณิตศาสตร์อย่างเคร่งครัด:
@@ -116,9 +130,9 @@ flowchart TD
      - Windows: Windows Media OCR API (`--backend winrt`)
      - ลินุกซ์/เซิร์ฟเวอร์: Tesseract OCR (`--backend tesseract`)
      - ระบบอัตโนมัติ: โหมด VLM Fallback (`--backend vlm_fallback`)
-   * **การตรวจสอบแบบ Dual-Pass:**
-     - เปรียบเทียบกับผลการสกัดรอบแรกด้วย `--compare-json <pass1.json>`
-     - เปรียบเทียบกับ Single Source of Truth ด้วย `--data-py <brand_data.py>`
+   * **การตรวจสอบแบบ Dual-Pass (Row-Aligned Semantic Diff):**
+     - รองรับ `--deskew` เพื่อชดเชยความเอียงของภาพถ่าย/กระป๋องโค้ง และรายงานค่าความมั่นใจของ OCR (`[LOW_CONF=...]`)
+     - เปรียบเทียบกับผลการสกัดรอบแรกด้วย `--compare-json <pass1.json>` หรือเทียบกับ Single Source of Truth ด้วย `--data-py <brand_data.py>` (โหมดเริ่มต้น `--compare-mode auto` จับคู่รายสารอาหารเพื่อตรวจจับอาการแถวเลื่อน)
 3. ข้อมูลที่ต้องสกัดให้ครบทุกมุม:
    * **ด้านหน้ากระป๋อง/กล่อง:** ชื่อการค้า (ไทย/อังกฤษ), ชื่อสามัญ, ชนิดของอาหารทางการแพทย์, กลิ่น/รสชาติ, ปริมาณสุทธิ
    * **แผงข้อมูลทางคลินิก:** Sole source, Isotonic, Osmolality (mOsm/kg), Renal Solute Load, ดัชนีน้ำตาล (GI), โหลดน้ำตาล (GL), Respiratory Quotient (RQ), Lactose Free, Gluten Free
@@ -176,15 +190,20 @@ flowchart TD
 
 ### ขั้นตอนที่ 4: สถาปัตยกรรมข้อมูลโมดูลาร์และการสร้าง Excel คู่ขนาน (Dual-Delivery Excel Standards)
 
-#### 4.1 สถาปัตยกรรมข้อมูลเป็นศูนย์กลาง (SSOT Pattern)
-* อ้างอิงและปฏิบัติตาม Canonical Schema ใน `<skill_dir>/assets/brand_data_template.py`:
+#### 4.1 สถาปัตยกรรมข้อมูลเป็นศูนย์กลาง (SSOT Pattern & Schema v2)
+* อ้างอิงและปฏิบัติตาม Canonical Schema v2 ใน `<skill_dir>/assets/brand_data_schema.json` และ `<skill_dir>/assets/brand_data_template.py`:
   - `BRAND_META`: พจนานุกรมชื่อแบรนด์และชื่อไฟล์ Master Excel
-  - `PRODUCTS`: รายการพจนานุกรมผลิตภัณฑ์ที่ประกอบด้วย `id`, `folder`, `trade_th`, `trade_en`, `base_type`, `base_value`, `base_kcal`, `serving_g`, `serving_kcal`, `nominal_pcf`, `clinical_exemptions`, `ingredients`, และ `nutrients`
+  - `PRODUCTS`: รายการพจนานุกรมผลิตภัณฑ์ที่ประกอบด้วย `id` (≤31 ตัวอักษร), `folder`, `trade_th`, `trade_en`, `base_type`, `base_value`, `base_kcal`, `serving_g`, `serving_kcal`, `nominal_pcf`, `clinical_exemptions`, `nutrient_forms` (ตัวเลือกสำหรับระบุรูปเคมีของวิตามินข้อ 2.5 เช่น `{"vitamin_e": "dl-alpha", "folate": "food_folate"}`), `ingredients`, และ `nutrients`
   - ฟิลด์ `clinical_exemptions` บรรจุรายการสารอาหารที่ได้รับการยกเว้นจากการตรวจ Outlier เช่น สูตรไต (`["potassium", "vitamin_d"]`), สูตรตับ, หรือสูตรเฉพาะทางอื่นๆ
-* แยกข้อมูลสารอาหารและส่วนประกอบของแต่ละแบรนด์ออกมาเป็นไฟล์โมดูลาร์ เช่น `scripts/sample_data.py`
-* ใช้เป็น **Single Source of Truth** ที่แชร์ร่วมกันระหว่างสคริปต์สร้าง Markdown (Set 1 & Set 2), สคริปต์สร้าง Excel และชุดทดสอบ Unit Tests
-* **Data-Driven Generator Pattern:** ห้ามฮาร์ดโค้ดตารางตัวเลขสารอาหารซ้ำในสคริปต์ ให้ดึงข้อมูลจากไฟล์โมดูลาร์เสมอ
-* **Atomic Regeneration:** เมื่อบรรจุภัณฑ์จริงมีการปรับปรุงสูตร ให้แก้ไขที่ไฟล์ข้อมูลโมดูลาร์เป็นลำดับแรก แล้วสั่งรันสร้างเอกสาร Set 1, Set 2, Standalone Excel, Master Excel และ Brand `README.md` พร้อมกันในรอบเดียว
+* รองรับทั้งไฟล์ `.py` และ `.json` เป็น **Single Source of Truth** ที่แชร์ร่วมกันระหว่างตัวสร้างเอกสาร Set 1/Set 2, Excel, และชุดทดสอบ Unit Tests
+* **Universal Deliverables Generator:** ใช้ `<skill_dir>/scripts/build_deliverables.py` สร้างครบทั้ง Set 1 Markdown, Set 2 Markdown (พร้อม Normalized 445), Standalone Excel, Brand Master Excel, และ Brand `README.md` จากไฟล์ SSOT เพียงไฟล์เดียวโดยไม่ฮาร์ดโค้ดเลขแถว:
+  ```bash
+  # macOS / Linux
+  python3 <skill_dir>/scripts/build_deliverables.py --data scripts/<brand>_data.py --output-dir <brand_dir> --with-readme --audit --strict
+  # Windows
+  py -3 <skill_dir>/scripts/build_deliverables.py --data scripts/<brand>_data.json --output-dir <brand_dir> --with-readme --audit --strict
+  ```
+* **Atomic Regeneration:** เมื่อบรรจุภัณฑ์จริงมีการปรับปรุงสูตร ให้แก้ไขที่ไฟล์ข้อมูล SSOT เป็นลำดับแรก แล้วสั่งรัน `build_deliverables.py` เพื่อสร้างเอกสารทั้งหมดพร้อมกันในรอบเดียว
 
 #### 4.2 มาตรฐานการสร้างไฟล์ Excel คู่ขนาน (Dual-Delivery Standards)
 ต้องส่งมอบไฟล์ Excel **2 ระดับเสมอ**:
@@ -225,11 +244,11 @@ flowchart TD
 เรียกใช้เครื่องมือตรวจสอบคุณภาพข้อมูลของระบบ `<skill_dir>/scripts/pipeline_audit.py`:
 ```bash
 # macOS / Linux
-python3 <skill_dir>/scripts/pipeline_audit.py --data scripts/<brand>_data.py --workspace . --cohort-min 5
+python3 <skill_dir>/scripts/pipeline_audit.py --data scripts/<brand>_data.py --workspace . --cohort-min 5 --strict --json-report audit_report.json
 # Windows
-py -3 <skill_dir>/scripts/pipeline_audit.py --data scripts/<brand>_data.py --workspace . --cohort-min 5
+py -3 <skill_dir>/scripts/pipeline_audit.py --data scripts/<brand>_data.py --workspace . --cohort-min 5 --strict --json-report audit_report.json
 ```
-เครื่องมือนี้ทำการตรวจสอบ 5 ด่านหลักอย่างเข้มงวด:
+เครื่องมือนี้ทำการตรวจสอบ 5 ด่านหลักอย่างเข้มงวด (และรองรับ `--strict` + `--json-report` สำหรับตรวจสอบ Set 1 clinical contraindications, ผลรวมส่วนประกอบ ~100%, ชีต Normalized 445 และ Freeze Panes):
 1. **Dual-Column Ratio Consistency:** ตรวจสอบความสอดคล้องระหว่างค่าต่อหน่วยบริโภคและค่าต่อ 100g ให้ตรงกับอัตราส่วนน้ำหนัก
 2. **Macro Energy Balance:** ตรวจสอบพลังงานจากสารอาหารหลัก $4\times P + 9\times F + 4\times C$ ว่าตรงกับพลังงานรวมที่ระบุบนฉลากภายในเกณฑ์ความคลาดเคลื่อน $\pm 6\%$
 3. **Thai RDI Bounds Cross-Validation:** ตรวจสอบค่าสารอาหารต่อ 1,000 kcal ตามประกาศกระทรวงสาธารณสุข ฉบับที่ 445 ให้อยู่ในช่วง $2\% - 1000\%$ Thai RDI โดยเคารพข้อยกเว้นใน `clinical_exemptions`

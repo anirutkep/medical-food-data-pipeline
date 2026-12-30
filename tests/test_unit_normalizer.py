@@ -137,8 +137,65 @@ class TestUnitNormalizer(unittest.TestCase):
         self.assertIsNone(canonicalize_nutrient_name("HMB"))
         self.assertIsNone(canonicalize_nutrient_name("เอช เอ็ม บี"))
         self.assertIsNone(canonicalize_nutrient_name("เบตา-แคโรทีน (Beta-carotene)"))
+        self.assertIsNone(canonicalize_nutrient_name("เบต้าแคโรทีน (Beta-carotene)"))
         self.assertIsNone(canonicalize_nutrient_name("พลังงานจากไขมัน (Energy from fat)"))
         self.assertIsNone(canonicalize_nutrient_name("ไขมันทรานส์ (Trans fat)"))
+
+    def test_v020_fiber_unicode_units_and_nutrient_forms(self):
+        """v0.2.0: Primary fiber labels with source tags, Greek μg/Thai ก., and explicit nutrient_forms."""
+        # Primary fiber rows with parenthesized source descriptors MUST map to dietary_fiber
+        self.assertEqual(canonicalize_nutrient_name("ใยอาหาร (FOS)"), "dietary_fiber")
+        self.assertEqual(canonicalize_nutrient_name("ใยอาหารทั้งหมด (Total Fiber / FOS)"), "dietary_fiber")
+        self.assertEqual(canonicalize_nutrient_name("ใยอาหาร (Polydextrose)"), "dietary_fiber")
+        # Sub-fractions and standalone prebiotics remain None
+        self.assertIsNone(canonicalize_nutrient_name("ใยอาหารชนิดละลายน้ำ (Soluble fiber)"))
+        self.assertIsNone(canonicalize_nutrient_name("Insoluble dietary fiber"))
+        self.assertIsNone(canonicalize_nutrient_name("ฟรุกโตโอลิโกแซคคาไรด์ (FOS)"))
+
+        # Unicode Greek mu (U+03BC), micro sign (U+00B5), Thai gram/mL abbreviations
+        self.assertEqual(normalize_unit_token("μg"), "mcg")
+        self.assertEqual(normalize_unit_token("µg"), "mcg")
+        self.assertEqual(normalize_unit_token("μg RAE"), "mcg RAE")
+        self.assertEqual(normalize_unit_token("μg DFE"), "mcg DFE")
+        self.assertEqual(normalize_unit_token("ก."), "g")
+        self.assertEqual(normalize_unit_token("g (กรัม)"), "g")
+        self.assertEqual(normalize_unit_token("มล."), "mL")
+
+        # Vitamin E in mg with synthetic dl-alpha/all-rac -> 0.5 factor (MOPH 445 Sec. 2.5)
+        vit_e_mg_syn = normalize_nutrient(
+            "วิตามินอี (Vitamin E)",
+            "mg",
+            20.0,
+            ingredients_text="dl-alpha-tocopheryl acetate",
+        )
+        self.assertAlmostEqual(vit_e_mg_syn["normalized_1000kcal"], 10.0, places=2)
+
+        vit_e_mg_form = normalize_nutrient(
+            "วิตามินอี (Vitamin E)",
+            "mg",
+            20.0,
+            nutrient_forms={"vitamin_e": "dl-alpha"},
+        )
+        self.assertAlmostEqual(vit_e_mg_form["normalized_1000kcal"], 10.0, places=2)
+
+        # Explicit food_folate override -> 1.0 factor (no 1/0.6 synthetic multiplier)
+        fol_food = normalize_nutrient(
+            "โฟเลต (Folate)",
+            "μg",
+            200.0,
+            nutrient_forms={"folate": "food_folate"},
+        )
+        self.assertEqual(fol_food["target_unit"], "mcg DFE")
+        self.assertAlmostEqual(fol_food["normalized_1000kcal"], 200.0, places=2)
+
+        # Explicit beta_carotene override for Vitamin A -> 0.05 mcg RAE per IU
+        vit_a_bc = normalize_nutrient(
+            "วิตามินเอ (Vitamin A)",
+            "IU",
+            2000.0,
+            nutrient_forms={"vitamin_a": "beta_carotene"},
+        )
+        self.assertAlmostEqual(vit_a_bc["normalized_1000kcal"], 100.0, places=2)
 
     def test_canonical_template_contract(self):
         """Verify brand_data_template.py satisfies all canonical SSOT schema requirements."""

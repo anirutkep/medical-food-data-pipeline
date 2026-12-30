@@ -5,16 +5,21 @@ Pipeline Audit Engine for Medical Food & Enteral Nutrition Deliverables.
 Validates canonical data.py products and filesystem deliverables against clinical
 and regulatory constraints:
   1. Dual-column (v1, v2) consistency (base vs serving ratio)
-  2. Macronutrient caloric consistency (4*P + 9*F + 4*C vs base_kcal within 6%)
+  2. Macronutrient caloric consistency (4*P + 9*F + 4*C vs base_kcal within 6%,
+     supporting dietary fiber and optional polyol/MCT energy adjustments)
   3. Thai RDI 445 plausibility bounds [2.0%, 1000.0%] for micronutrients
+     (with ingredients_text & optional nutrient_forms chemical-form awareness)
   4. Cross-product cohort outlier detection (ratio > 10.0 or < 0.1 vs cohort median)
-  5. Deliverables parity: Set 2 Markdown (02_*.md) and Standalone Excel (*_Nutrition_1000kcal.xlsx)
+  5. Deliverables parity: Set 2 Markdown (02_*.md), Standalone Excel (*_Nutrition_1000kcal.xlsx),
+     Excel formula error detection (#REF!, #DIV/0!, #VALUE!, #NAME?, #N/A, #NUM!),
+     and optional --strict Set 1 clinical invariants / ingredients sum / normalized sheet checks.
 """
 
 from __future__ import annotations
 import argparse
 import importlib.util
-import os
+import json
+import re
 import statistics
 import sys
 from pathlib import Path
@@ -31,6 +36,8 @@ from unit_normalizer import (
     canonicalize_nutrient_name,
     normalize_nutrient,
 )
+
+_EXCEL_ERROR_TOKENS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!")
 
 
 def load_canonical_products(data_py_path: str | Path) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
@@ -84,18 +91,42 @@ def load_canonical_products(data_py_path: str | Path) -> Tuple[Dict[str, Any], L
             if not isinstance(exemptions, list) or any(not isinstance(e, str) for e in exemptions):
                 raise ValueError(f"Product '{prod.get('id')}' 'clinical_exemptions' must be a list of strings")
 
+        nutrient_forms = prod.get("nutrient_forms")
+        if nutrient_forms is not None:
+            if not isinstance(nutrient_forms, dict):
+                raise ValueError(f"Product '{prod.get('id')}' 'nutrient_forms' must be a dict")
+
     return mod.BRAND_META, mod.PRODUCTS
+
+
+def _product_ingredients_text(p: Dict[str, Any]) -> str:
+    """Join ingredient names and clinical roles into a single context string."""
+    parts: List[str] = []
+    for ing in p.get("ingredients") or []:
+        if isinstance(ing, (list, tuple)):
+            parts.extend(str(x) for x in ing if isinstance(x, str))
+        elif isinstance(ing, str):
+            parts.append(ing)
+    return " ".join(parts)
 
 
 def audit_products(
     products: List[Dict[str, Any]],
     workspace_root: str | Path,
     cohort_min: int = 5,
+    strict: bool = False,
 ) -> Dict[str, Any]:
     """
     Run 5 audit checks across the canonical product list and workspace deliverables.
 
-    Returns dictionary containing pass/fail flag and detailed error lists.
+    Parameters:
+      products: List of canonical product dicts
+      workspace_root: Root directory containing product folders
+      cohort_min: Minimum cohort size before cross-product outlier detection activates
+      strict: If True, also enforces Set 1 clinical contraindications, ingredients % sum,
+              Set 2 normalized columns, and Excel Normalized sheet + freeze panes.
+
+    Returns dictionary containing pass/fail flag, warnings, and detailed error lists.
     """
     ws_root = Path(workspace_root).resolve()
 
@@ -105,6 +136,7 @@ def audit_products(
     outlier_errors: List[str] = []
     outlier_skipped: bool = False
     parity_errors: List[str] = []
+    warnings: List[str] = []
 
     macro_keys = {"total_fat", "saturated_fat", "cholesterol", "protein", "total_carbohydrate", "dietary_fiber"}
     excluded_outlier_keys = {"saturated_fat", "cholesterol", "dietary_fiber"}
@@ -113,8 +145,9 @@ def audit_products(
     for p in products:
         p_id = p.get("id", "Unknown")
         expected_ratio: Optional[float] = None
-        if p.get("base_value") and p.get("serving_g") and float(p["base_value"]) > 0:
-            expected_ratio = float(p["serving_g"]) / float(p["base_value"])
+        serving_size = p.get("serving_size") if p.get("serving_size") is not None else p.get("serving_g")
+        if p.get("base_value") and serving_size and float(p["base_value"]) > 0:
+            expected_ratio = float(serving_size) / float(p["base_value"])
         elif p.get("base_kcal") and p.get("serving_kcal") and float(p["base_kcal"]) > 0:
             expected_ratio = float(p["serving_kcal"]) / float(p["base_kcal"])
 
@@ -139,14 +172,14 @@ def audit_products(
                         f"(rel_err={rel_err:.3f} > 0.08, abs_err={abs_err:.3f} > 0.25)"
                     )
 
-    # 2. Macronutrient Caloric Consistency
+    # 2. Macronutrient Caloric Consistency & Nominal P:F:C Verification
     for p in products:
         p_id = p.get("id", "Unknown")
         ener = float(p["base_kcal"])
         p_val: Optional[float] = None
         f_val: Optional[float] = None
         c_val: Optional[float] = None
-        fiber_val: float = 0.0
+        fiber_val: Optional[float] = None
 
         for item in p.get("nutrients", []):
             name, unit, val_base, _ = item[0], item[1], item[2], item[3]
@@ -154,32 +187,64 @@ def audit_products(
                 continue
             name_str = str(name).strip()
             canon = canonicalize_nutrient_name(name_str)
-            if canon == "protein" or (p_val is None and ("โปรตีน" in name_str or "protein" in name_str.lower())):
+            # First-match-wins prevents sub-rows (e.g. secondary fiber rows) from overwriting totals
+            if p_val is None and (canon == "protein" or "โปรตีน" in name_str or "protein" in name_str.lower()):
                 p_val = float(val_base)
-            elif canon == "total_fat" or (f_val is None and ("ไขมันทั้งหมด" in name_str or "total fat" in name_str.lower())):
+            elif f_val is None and (canon == "total_fat" or "ไขมันทั้งหมด" in name_str or "total fat" in name_str.lower()):
                 f_val = float(val_base)
-            elif canon == "total_carbohydrate" or (c_val is None and ("คาร์โบไฮเดรต" in name_str or "carbohydrate" in name_str.lower())):
+            elif c_val is None and (canon == "total_carbohydrate" or "คาร์โบไฮเดรต" in name_str or "carbohydrate" in name_str.lower()):
                 c_val = float(val_base)
-            elif canon == "dietary_fiber" or ("ใยอาหาร" in name_str or "fiber" in name_str.lower()):
+            elif fiber_val is None and (canon == "dietary_fiber" or "ใยอาหาร" in name_str or "fiber" in name_str.lower()):
                 fiber_val = float(val_base)
+
+        fiber_num = fiber_val if fiber_val is not None else 0.0
 
         if p_val is not None and f_val is not None and c_val is not None:
             calc_gross = 4.0 * p_val + 9.0 * f_val + 4.0 * c_val
-            calc_net = 4.0 * p_val + 9.0 * f_val + 4.0 * max(0.0, c_val - fiber_val) + 2.0 * fiber_val
-            rel_err_gross = abs(calc_gross - ener) / ener
-            rel_err_net = abs(calc_net - ener) / ener
-            min_rel = min(rel_err_gross, rel_err_net)
+            calc_net = 4.0 * p_val + 9.0 * f_val + 4.0 * max(0.0, c_val - fiber_num) + 2.0 * fiber_num
+            candidates = [calc_gross, calc_net]
+
+            # Specialized formulas with MCT (8.3 kcal/g) or polyols/maltitol (~2.4 kcal/g)
+            ing_low = _product_ingredients_text(p).lower()
+            if "mct" in ing_low or "maltitol" in ing_low or "มอลทิทอล" in ing_low or "polydextrose" in ing_low:
+                calc_special = 4.0 * p_val + 8.3 * f_val + 4.0 * max(0.0, c_val - fiber_num) + 2.0 * fiber_num
+                candidates.append(calc_special)
+
+            min_rel = min(abs(c - ener) / ener for c in candidates)
             if min_rel > 0.06:
                 macro_errors.append(
                     f"[{p_id}] Macro energy mismatch: gross={calc_gross:.1f} kcal, net={calc_net:.1f} kcal vs "
                     f"base_kcal={ener:.1f} kcal (min rel_err={min_rel*100:.1f}% > 6%)"
                 )
 
+            # Check nominal P:F:C distribution when specified
+            nom = p.get("nominal_pcf")
+            if isinstance(nom, (tuple, list)) and len(nom) == 3 and calc_gross > 0:
+                act_p = (4.0 * p_val / calc_gross) * 100.0
+                act_f = (9.0 * f_val / calc_gross) * 100.0
+                act_c = (4.0 * c_val / calc_gross) * 100.0
+                max_pcf_diff = max(
+                    abs(act_p - float(nom[0])),
+                    abs(act_f - float(nom[1])),
+                    abs(act_c - float(nom[2])),
+                )
+                if max_pcf_diff > 5.0:
+                    msg = (
+                        f"[{p_id}] Nominal P:F:C {tuple(nom)} diverges from calculated "
+                        f"({act_p:.1f}:{act_f:.1f}:{act_c:.1f}, max_diff={max_pcf_diff:.1f} pp > 5.0 pp)"
+                    )
+                    if strict:
+                        macro_errors.append(msg)
+                    else:
+                        warnings.append(msg)
+
     # 3. Thai RDI 445 Micronutrient Plausibility [2.0%, 1000.0%]
     for p in products:
         p_id = p.get("id", "Unknown")
         base_kcal = float(p["base_kcal"])
         exemptions = set(p.get("clinical_exemptions") or [])
+        ing_text = _product_ingredients_text(p)
+        n_forms = p.get("nutrient_forms")
 
         for item in p.get("nutrients", []):
             name, unit, val_base, _ = item[0], item[1], item[2], item[3]
@@ -193,7 +258,13 @@ def audit_products(
                 continue
             if canon in THAI_RDI_445_STANDARDS:
                 val_1000 = float(val_base) * (1000.0 / base_kcal)
-                res = normalize_nutrient(name_str, str(unit), val_1000)
+                res = normalize_nutrient(
+                    name_str,
+                    str(unit),
+                    val_1000,
+                    ingredients_text=ing_text,
+                    nutrient_forms=n_forms,
+                )
                 norm_val = res["normalized_1000kcal"]
                 rdi = float(THAI_RDI_445_STANDARDS[canon]["rdi"])
                 if norm_val is not None and rdi > 0:
@@ -214,16 +285,26 @@ def audit_products(
 
         for p in products:
             base_kcal = float(p["base_kcal"])
+            ing_text = _product_ingredients_text(p)
+            n_forms = p.get("nutrient_forms")
+            seen_in_prod: set[str] = set()
             for item in p.get("nutrients", []):
                 name, unit, val_base, _ = item[0], item[1], item[2], item[3]
                 if val_base is None or float(val_base) <= 0:
                     continue
                 name_str = str(name).strip()
                 canon = canonicalize_nutrient_name(name_str)
-                if not canon or canon in excluded_outlier_keys:
+                if not canon or canon in excluded_outlier_keys or canon in seen_in_prod:
                     continue
+                seen_in_prod.add(canon)
                 val_1000 = float(val_base) * (1000.0 / base_kcal)
-                res = normalize_nutrient(name_str, str(unit), val_1000)
+                res = normalize_nutrient(
+                    name_str,
+                    str(unit),
+                    val_1000,
+                    ingredients_text=ing_text,
+                    nutrient_forms=n_forms,
+                )
                 norm_val = res["normalized_1000kcal"]
                 if norm_val is not None and norm_val > 0:
                     cohort_values.setdefault(canon, []).append((p, norm_val))
@@ -245,52 +326,107 @@ def audit_products(
                                 f"ratio={ratio:.2f} (outside [0.1, 10.0])"
                             )
 
-    # 5. Deliverables Parity Checks
+    # 5. Deliverables Parity & Clinical Invariants Checks
     for p in products:
         p_id = p.get("id", "Unknown")
         folder = p.get("folder", "")
         p_dir = ws_root / folder
 
+        # Ingredients % w/w sum check (strict error, non-strict warning)
+        ings = p.get("ingredients")
+        if isinstance(ings, list) and len(ings) > 0:
+            pct_vals = [float(i[1]) for i in ings if isinstance(i, (list, tuple)) and len(i) >= 2 and isinstance(i[1], (int, float))]
+            if pct_vals:
+                ing_sum = sum(pct_vals)
+                if ing_sum < 98.0 or ing_sum > 101.0:
+                    msg = f"[{p_id}] Ingredients % w/w sum is {ing_sum:.2f}% (expected ~100%)"
+                    if strict:
+                        parity_errors.append(msg)
+                    else:
+                        warnings.append(msg)
+
         if not p_dir.is_dir():
             parity_errors.append(f"[{p_id}] Product directory not found: {p_dir}")
             continue
 
-        # Set 2 Markdown verification
+        # Set 1 Markdown verification (strict mode enforces clinical contraindications)
+        set1_files = sorted(p_dir.glob("01_*.md"))
+        if strict:
+            if not set1_files:
+                parity_errors.append(f"[{p_id}] Missing Set 1 Label Markdown (01_*.md) in {p_dir}")
+            else:
+                for s1 in set1_files:
+                    try:
+                        s1_txt = s1.read_text(encoding="utf-8")
+                        s1_low = s1_txt.lower()
+                        if "ห้ามให้ทางหลอดเลือดดำ" not in s1_txt and "not for intravenous" not in s1_low:
+                            parity_errors.append(
+                                f"[{p_id}] Set 1 Markdown {s1.name} missing mandatory IV contraindication warning"
+                            )
+                    except Exception as exc:
+                        parity_errors.append(f"[{p_id}] Error reading Set 1 Markdown {s1.name}: {exc}")
+
+        # Set 2 Markdown verification (all 02_*.md files for multi-flavor safety)
         md_files = sorted(p_dir.glob("02_*.md"))
         if not md_files:
             parity_errors.append(f"[{p_id}] Missing Set 2 Markdown (02_*.md) in {p_dir}")
         else:
-            try:
-                md_content = md_files[0].read_text(encoding="utf-8")
-                if "1,000" not in md_content and "1000" not in md_content:
-                    parity_errors.append(f"[{p_id}] Set 2 Markdown in {p_dir} missing '1,000' or '1000'")
-            except Exception as exc:
-                parity_errors.append(f"[{p_id}] Error reading Markdown file {md_files[0]}: {exc}")
+            for md_f in md_files:
+                try:
+                    md_content = md_f.read_text(encoding="utf-8")
+                    if "1,000" not in md_content and "1000" not in md_content:
+                        parity_errors.append(f"[{p_id}] Set 2 Markdown {md_f.name} missing '1,000' or '1000'")
+                    if strict:
+                        if "หน่วยมาตรฐาน (Thai RDI 445)" not in md_content or "ปริมาณมาตรฐานต่อ 1,000 kcal" not in md_content:
+                            parity_errors.append(
+                                f"[{p_id}] Set 2 Markdown {md_f.name} missing MOPH 445 normalized columns"
+                            )
+                except Exception as exc:
+                    parity_errors.append(f"[{p_id}] Error reading Markdown file {md_f.name}: {exc}")
 
-        # Standalone Excel verification
+        # Standalone Excel verification (all workbooks in product folder)
         xlsx_files = sorted([f for f in p_dir.glob("*_Nutrition_1000kcal.xlsx") if not f.name.startswith("~$")])
         if not xlsx_files:
             parity_errors.append(f"[{p_id}] Missing *_Nutrition_1000kcal.xlsx in {p_dir}")
         else:
-            try:
-                wb = openpyxl.load_workbook(str(xlsx_files[0]), data_only=False)
-                has_round = False
-                for ws in wb.worksheets:
-                    for row in ws.iter_rows(values_only=True):
-                        for cell_val in row:
-                            if isinstance(cell_val, str) and "=ROUND(" in cell_val.upper():
-                                has_round = True
-                                break
-                        if has_round:
-                            break
-                    if has_round:
-                        break
-                if not has_round:
-                    parity_errors.append(
-                        f"[{p_id}] Excel workbook {xlsx_files[0].name} missing '=ROUND(' dynamic formulas"
-                    )
-            except Exception as exc:
-                parity_errors.append(f"[{p_id}] Failed parsing Excel workbook {xlsx_files[0].name}: {exc}")
+            for xf in xlsx_files:
+                try:
+                    wb = openpyxl.load_workbook(str(xf), data_only=False)
+                    has_round = False
+                    formula_errors: List[str] = []
+                    for ws in wb.worksheets:
+                        for r_idx, row in enumerate(ws.iter_rows(values_only=True), 1):
+                            for c_idx, cell_val in enumerate(row, 1):
+                                if isinstance(cell_val, str):
+                                    upper_val = cell_val.upper()
+                                    if "=ROUND(" in upper_val:
+                                        has_round = True
+                                    for err_tok in _EXCEL_ERROR_TOKENS:
+                                        if err_tok in upper_val:
+                                            formula_errors.append(f"{ws.title}!R{r_idx}C{c_idx}={cell_val}")
+                    if not has_round:
+                        parity_errors.append(
+                            f"[{p_id}] Excel workbook {xf.name} missing '=ROUND(' dynamic formulas"
+                        )
+                    if formula_errors:
+                        parity_errors.append(
+                            f"[{p_id}] Excel workbook {xf.name} contains formula errors: {', '.join(formula_errors[:5])}"
+                        )
+                    if strict:
+                        norm_sheet = next(
+                            (s for s in wb.sheetnames if s in ("Normalized_1000kcal_445", "02_Normalized_445")),
+                            None,
+                        )
+                        if norm_sheet is None:
+                            parity_errors.append(
+                                f"[{p_id}] Excel workbook {xf.name} missing Normalized_1000kcal_445 sheet"
+                            )
+                        elif not wb[norm_sheet].freeze_panes:
+                            parity_errors.append(
+                                f"[{p_id}] Excel workbook {xf.name} sheet '{norm_sheet}' missing freeze_panes"
+                            )
+                except Exception as exc:
+                    parity_errors.append(f"[{p_id}] Failed parsing Excel workbook {xf.name}: {exc}")
 
     passed = (
         len(ratio_errors) == 0
@@ -302,6 +438,7 @@ def audit_products(
 
     return {
         "passed": passed,
+        "strict": strict,
         "product_count": len(products),
         "ratio_errors": ratio_errors,
         "macro_errors": macro_errors,
@@ -309,6 +446,7 @@ def audit_products(
         "outlier_errors": outlier_errors,
         "outlier_skipped": outlier_skipped,
         "parity_errors": parity_errors,
+        "warnings": warnings,
     }
 
 
@@ -317,6 +455,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--data", required=True, help="Path to data.py containing BRAND_META and PRODUCTS")
     parser.add_argument("--workspace", required=True, help="Path to workspace root directory")
     parser.add_argument("--cohort-min", type=int, default=5, help="Minimum cohort size for outlier check (default: 5)")
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Enforce strict clinical & deliverables checks (Set 1 IV warning, ingredients ~100%, normalized columns/sheets, freeze panes)",
+    )
+    parser.add_argument(
+        "--json-report",
+        default=None,
+        help="Optional path to write a structured JSON audit report",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -325,9 +473,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Error loading canonical products: {exc}", file=sys.stderr)
         return 1
 
-    res = audit_products(products, args.workspace, cohort_min=args.cohort_min)
+    res = audit_products(products, args.workspace, cohort_min=args.cohort_min, strict=args.strict)
     brand_name = meta.get("brand_name", "Unknown")
-    print(f"=== Pipeline Audit Report: {brand_name} ({res['product_count']} product(s)) ===")
+
+    if args.json_report:
+        report_payload = {"brand_name": brand_name, **res}
+        out_path = Path(args.json_report)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(report_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    mode_label = " [STRICT]" if args.strict else ""
+    print(f"=== Pipeline Audit Report: {brand_name} ({res['product_count']} product(s)){mode_label} ===")
     print(f"Status: {'PASSED' if res['passed'] else 'FAILED'}")
     if res["outlier_skipped"]:
         print("Cohort Outlier Check: SKIPPED (cohort size < cohort_min)")
@@ -341,6 +497,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"\n--- {err_type.upper()} ({len(errs)}) ---")
             for e in errs:
                 print(f"  * {e}")
+
+    if res["warnings"]:
+        print(f"\n--- WARNINGS ({len(res['warnings'])}) ---")
+        for w in res["warnings"]:
+            print(f"  ! {w}")
 
     return 0 if res["passed"] else 1
 

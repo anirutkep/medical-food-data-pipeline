@@ -114,7 +114,27 @@ def detect_workbook_font(wb: openpyxl.Workbook) -> str:
     return "TH Sarabun New"
 
 
-def process_set2_markdown(md_path: str | Path, dry_run: bool = False) -> bool:
+def _extract_markdown_ingredients_text(lines: List[str], table_hdr_idx: int) -> str:
+    """Extract the full ingredients section (and additives/notes) above the nutrition table."""
+    ing_lines: List[str] = []
+    in_ing_section = False
+    for line in lines[:table_hdr_idx]:
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            low = stripped.lower()
+            in_ing_section = any(k in low for k in ("ส่วนประกอบ", "ingredient", "วัตถุเจือปน", "additive"))
+        if in_ing_section:
+            ing_lines.append(line)
+    if ing_lines:
+        return "\n".join(ing_lines)
+    return "\n".join(lines[:table_hdr_idx])
+
+
+def process_set2_markdown(
+    md_path: str | Path,
+    dry_run: bool = False,
+    nutrient_forms: Optional[Dict[str, str]] = None,
+) -> bool:
     """
     Add or update normalized unit & quantity columns in Section 4 Nutrition Facts table.
 
@@ -136,7 +156,6 @@ def process_set2_markdown(md_path: str | Path, dry_run: bool = False) -> bool:
     )
 
     lines = content.splitlines()
-    ingredients_text = "\n".join(lines[:70])
 
     hdr_idx = None
     for i, line in enumerate(lines):
@@ -148,6 +167,8 @@ def process_set2_markdown(md_path: str | Path, dry_run: bool = False) -> bool:
 
     if hdr_idx is None:
         return False
+
+    ingredients_text = _extract_markdown_ingredients_text(lines, hdr_idx)
 
     # Find end of table
     end_idx = hdr_idx + 1
@@ -203,7 +224,13 @@ def process_set2_markdown(md_path: str | Path, dry_run: bool = False) -> bool:
             norm_unit_cell = "-" if raw_unit else ""
             norm_val_cell = raw_val_str if ("<" in raw_val_str or ">" in raw_val_str) else ""
         else:
-            res = normalize_nutrient(raw_name, raw_unit, val_num, ingredients_text)
+            res = normalize_nutrient(
+                raw_name,
+                raw_unit,
+                val_num,
+                ingredients_text,
+                nutrient_forms=nutrient_forms,
+            )
             norm_unit_cell = str(res["target_unit"])
             norm_val_cell = f"**{res['normalized_1000kcal']:,.2f}**"
             note = str(res["note"])
@@ -267,6 +294,7 @@ def process_excel_workbook(
     xlsx_path: str | Path,
     font_name: Optional[str] = None,
     dry_run: bool = False,
+    nutrient_forms: Optional[Dict[str, str]] = None,
 ) -> bool:
     """
     Build or update normalized sheet with 100% dynamic Excel formulas and glyph-aware width.
@@ -319,7 +347,13 @@ def process_excel_workbook(
             if isinstance(raw_val, str) and not raw_val.startswith("="):
                 continue
 
-            res = normalize_nutrient(name_str, unit_str, 1.0, ing_text)
+            res = normalize_nutrient(
+                name_str,
+                unit_str,
+                1.0,
+                ing_text,
+                nutrient_forms=nutrient_forms,
+            )
             canon = res["canonical_key"]
             rdi_val = THAI_RDI_445_STANDARDS[canon]["rdi"] if canon and canon in THAI_RDI_445_STANDARDS else None
             rdi_no = THAI_RDI_445_STANDARDS[canon]["no"] if canon and canon in THAI_RDI_445_STANDARDS else None
@@ -342,6 +376,7 @@ def process_excel_workbook(
 
     ws_norm = wb.create_sheet(title=target_sheet_name)
     ws_norm.views.sheetView[0].showGridLines = True
+    ws_norm.freeze_panes = "D5"
 
     ws_norm["A1"] = "ตารางค่าสารอาหารมาตรฐานต่อ 1,000 kcal (Normalized ตามประกาศกระทรวงสาธารณสุข ฉบับที่ 445 พ.ศ. 2566)"
     ws_norm["A1"].font = styles["title"]
@@ -383,7 +418,7 @@ def process_excel_workbook(
             rec["sheet"],
             rec["rdi_no"] if rec["rdi_no"] is not None else "-",
             rec["name"],
-            f"=ROUND({sheet_ref}, 2)",
+            f"=ROUND({sheet_ref}, 4)",
             rec["raw_unit"],
             rec["factor"],
             f"=ROUND(D{r}*F{r}, 2)",

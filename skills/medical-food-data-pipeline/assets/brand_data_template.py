@@ -26,6 +26,9 @@ Schema Structure:
       * "clinical_exemptions": List[str] of canonical MOPH 445 nutrient keys exempted from standard
                               cohort outlier or clinical plausibility checks (e.g. ["potassium", "vitamin_d"]
                               for specialized renal formulas, or [] for standard complete formulas)
+      * "nutrient_forms": Optional Dict[str, str] explicitly specifying chemical forms for MOPH 445
+                          Section 2.5 conversions (e.g. {"vitamin_e": "dl-alpha", "folate": "folic_acid",
+                          "vitamin_a": "preformed"}) when premix labels omit chemical form names
       * "ingredients": List[Tuple[str, float, str]] -> (ingredient_name, percentage_w_w, clinical_role)
                        Total percentage should sum to approximately 100.0%
       * "nutrients": List[Tuple[str, str, Optional[float], Optional[float]]] ->
@@ -61,6 +64,10 @@ PRODUCTS: List[Dict[str, Any]] = [
         # Clinical exemptions: List of canonical MOPH 445 nutrient keys exempted from
         # standard cohort outlier or RDI deficiency checks (e.g. ["potassium", "phosphorus"] for renal formulas)
         "clinical_exemptions": [],
+
+        # Optional explicit chemical forms for MOPH 445 Section 2.5 conversions
+        # e.g. {"vitamin_e": "d-alpha" | "dl-alpha", "folate": "folic_acid" | "food_folate", "vitamin_a": "preformed" | "beta_carotene"}
+        "nutrient_forms": {},
 
         # Ingredients: List[Tuple[name, pct_w_w, clinical_role]] (sum ~100%)
         "ingredients": [

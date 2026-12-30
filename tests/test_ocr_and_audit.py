@@ -159,9 +159,10 @@ class TestOcrAndAudit(unittest.TestCase):
                 encoded_idx = cmd_args.index("-EncodedCommand") + 1
                 b64_str = cmd_args[encoded_idx]
 
-                # Assert base64 decodes cleanly from utf-16le
+                # Assert base64 decodes cleanly from utf-16le and uses explicit TryCreateFromLanguage
                 decoded_script = base64.b64decode(b64_str).decode("utf-16le")
                 self.assertIn("OCR_IMAGE_PATH", decoded_script)
+                self.assertIn("TryCreateFromLanguage", decoded_script)
 
                 # Assert OCR_IMAGE_PATH environment variable preserved exact Thai path
                 env_passed = mock_run.call_args[1].get("env", {})
@@ -416,9 +417,9 @@ class TestOcrAndAudit(unittest.TestCase):
             wb_loaded = openpyxl.load_workbook(standalone_path, data_only=False)
             self.assertIn("Normalized_1000kcal_445", wb_loaded.sheetnames)
             ws_norm = wb_loaded["Normalized_1000kcal_445"]
-            # Verify font inheritance
+            # Verify font inheritance, freeze_panes, and formulas
             self.assertEqual(ws_norm["A1"].font.name, "Cordia New")
-            # Verify formulas
+            self.assertEqual(ws_norm.freeze_panes, "D5")
             self.assertIn("ROUND(", str(ws_norm["D5"].value))
             self.assertIn("ROUND(", str(ws_norm["G5"].value))
 
@@ -619,6 +620,140 @@ class TestOcrAndAudit(unittest.TestCase):
             self.assertFalse(ds_store.exists())
             self.assertFalse(thumbs.exists())
             self.assertTrue(keep_file.exists())
+
+    def test_v020_ocr_semantic_row_shift_deskew_thai_digits_and_confidence(self):
+        """v0.2.0: Semantic diff catches row-shift swaps; deskew fixes tilted rows; Thai digits & confidence work."""
+        # 1. Thai numerals + confidence flagging + hyphenated FDA code ignored
+        tokens = [
+            (0.800, 0.10, "พลังงาน", 0.98, 0.02),
+            (0.801, 0.60, "๔๕๐ kcal", 0.72, 0.02),
+            (0.500, 0.10, "อย. 10-3-14623-5-0033", 0.95, 0.02),
+        ]
+        rows = group_tokens_by_y(tokens, y_thresh=0.012)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["numbers"], [450.0])
+        self.assertAlmostEqual(rows[0]["min_confidence"], 0.72, places=2)
+        self.assertTrue(rows[0]["low_confidence"])
+        # Hyphenated FDA code should not leak spurious numbers
+        self.assertEqual(rows[1]["numbers"], [])
+
+        # 2. Tilted label (slope = +0.05 across x=0.1 -> x=0.7 shifts y by +0.03 > y_thresh=0.012)
+        tilted_tokens = [
+            (0.800, 0.10, "Energy"),
+            (0.830, 0.70, "450"),
+            (0.700, 0.10, "Protein"),
+            (0.730, 0.70, "18.0"),
+            (0.600, 0.10, "Calcium"),
+            (0.630, 0.70, "400"),
+        ]
+        rows_no_deskew = group_tokens_by_y(tilted_tokens, y_thresh=0.012, deskew=False)
+        rows_deskew = group_tokens_by_y(tilted_tokens, y_thresh=0.012, deskew=True)
+        self.assertEqual(len(rows_no_deskew), 6)
+        self.assertEqual(len(rows_deskew), 3)
+        self.assertEqual(rows_deskew[0]["columns"], ["Energy", "450"])
+        self.assertEqual(rows_deskew[1]["columns"], ["Protein", "18.0"])
+        self.assertEqual(rows_deskew[2]["columns"], ["Calcium", "400"])
+
+        # 3. Row-shift swap detection (Calcium & Phosphorus swapped) + noise row tolerance
+        with tempfile.TemporaryDirectory() as tmpdir:
+            data_py = Path(tmpdir) / "swap_data.py"
+            data_py.write_text(
+                'PRODUCTS = [{"id": "P1", "nutrients": [\n'
+                '    ("แคลเซียม (Calcium)", "mg", 400.0, 200.0),\n'
+                '    ("ฟอสฟอรัส (Phosphorus)", "mg", 300.0, 150.0),\n'
+                ']}]\n',
+                encoding="utf-8",
+            )
+            swapped_ocr = [
+                {"y": 0.9, "columns": ["อย. 10-3-14623-5-0033 Header 2026"], "numbers": [2026.0]},
+                {"y": 0.6, "columns": ["แคลเซียม (Calcium)", "300", "150"], "numbers": [300.0, 150.0]},
+                {"y": 0.5, "columns": ["ฟอสฟอรัส (Phosphorus)", "400", "200"], "numbers": [400.0, 200.0]},
+            ]
+            diffs = compare_with_data_py(swapped_ocr, data_py)
+            self.assertEqual(len(diffs), 2)
+            self.assertTrue(any("calcium" in d for d in diffs))
+            self.assertTrue(any("phosphorus" in d for d in diffs))
+
+            aligned_ocr_with_noise = [
+                {"y": 0.9, "columns": ["เลข อย. / 2026"], "numbers": [2026.0]},
+                {"y": 0.6, "columns": ["แคลเซียม (Calcium)", "400", "200"], "numbers": [400.0, 200.0]},
+                {"y": 0.5, "columns": ["ฟอสฟอรัส (Phosphorus)", "300", "150"], "numbers": [300.0, 150.0]},
+            ]
+            self.assertEqual(compare_with_data_py(aligned_ocr_with_noise, data_py), [])
+
+    def test_v020_pipeline_audit_formula_errors_strict_and_json_report(self):
+        """v0.2.0: Audit catches Excel formula errors, supports --strict, respects first fiber row, and writes JSON report."""
+        import openpyxl
+        from pipeline_audit import main as audit_main
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            prod_dir = tmp_path / "TestBrand" / "Prod1"
+            prod_dir.mkdir(parents=True)
+
+            (prod_dir / "02_Prod1_Nutrition.md").write_text("# Prod 1\n1,000 kcal\n", encoding="utf-8")
+            xlsx_file = prod_dir / "Prod1_Nutrition_1000kcal.xlsx"
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws["A1"] = "=ROUND(100, 2)"
+            ws["B1"] = "#REF!"
+            wb.save(xlsx_file)
+
+            products = [
+                {
+                    "id": "Prod1",
+                    "folder": "TestBrand/Prod1",
+                    "trade_th": "สินค้า 1",
+                    "trade_en": "Product 1",
+                    "base_type": "powder",
+                    "base_value": 100.0,
+                    "base_kcal": 450.0,
+                    "serving_g": 50.0,
+                    "serving_kcal": 225.0,
+                    "nominal_pcf": (18, 32, 50),
+                    "clinical_exemptions": [],
+                    "nutrient_forms": {"vitamin_e": "d-alpha"},
+                    "ingredients": [("d-alpha-tocopheryl acetate & Whey", 100.0, "Complete")],
+                    "nutrients": [
+                        ("พลังงาน (Energy)", "kcal", 450.0, 225.0),
+                        ("โปรตีน (Protein)", "g", 20.25, 10.125),
+                        ("ไขมันทั้งหมด (Total Fat)", "g", 16.0, 8.0),
+                        ("คาร์โบไฮเดรตทั้งหมด (Total Carbohydrate)", "g", 56.25, 28.125),
+                        ("ใยอาหารทั้งหมด (Total Dietary Fiber)", "g", 6.0, 3.0),
+                        ("ใยอาหาร (Dietary Fiber)", "g", 2.0, 1.0),
+                        ("วิตามินอี (Vitamin E)", "IU", 13.5, 6.75),
+                    ],
+                }
+            ]
+
+            # 1. Formula error literal (#REF!) caught even in default mode
+            res_err = audit_products(products, tmp_path, cohort_min=5, strict=False)
+            self.assertFalse(res_err["passed"])
+            self.assertTrue(any("#REF!" in e for e in res_err["parity_errors"]))
+
+            # Fix #REF! -> default mode passes, but strict mode fails (missing 01_*.md & normalized sheet)
+            ws["B1"] = 42
+            wb.save(xlsx_file)
+            res_ok = audit_products(products, tmp_path, cohort_min=5, strict=False)
+            self.assertTrue(res_ok["passed"])
+
+            res_strict_fail = audit_products(products, tmp_path, cohort_min=5, strict=True)
+            self.assertFalse(res_strict_fail["passed"])
+            self.assertTrue(any("01_*.md" in e for e in res_strict_fail["parity_errors"]))
+            self.assertTrue(any("Normalized_1000kcal_445" in e for e in res_strict_fail["parity_errors"]))
+
+            # Verify --json-report CLI output
+            data_py = tmp_path / "d.py"
+            data_py.write_text(
+                f'BRAND_META = {{"brand_name": "TestBrand", "master_excel": "TB.xlsx"}}\nPRODUCTS = {products!r}\n',
+                encoding="utf-8",
+            )
+            report_path = tmp_path / "audit_out.json"
+            rc = audit_main(["--data", str(data_py), "--workspace", str(tmp_path), "--json-report", str(report_path)])
+            self.assertEqual(rc, 0)
+            rep = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertTrue(rep["passed"])
+            self.assertEqual(rep["brand_name"], "TestBrand")
 
 
 if __name__ == "__main__":

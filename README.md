@@ -2,7 +2,7 @@
 *(ระบบสกัดและประมวลผลข้อมูลอาหารทางการแพทย์และสารอาหารทางสายให้อาหาร)*
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version: 0.1.1](https://img.shields.io/badge/Version-0.1.1-informational.svg)](pyproject.toml)
+[![Version: 0.3.0](https://img.shields.io/badge/Version-0.3.0-informational.svg)](pyproject.toml)
 [![Python: >=3.10](https://img.shields.io/badge/Python-3.10%2B-brightgreen.svg)](https://www.python.org/)
 [![Thai FDA: MOPH 445](https://img.shields.io/badge/Thai%20FDA-MOPH%20Notification%20445-orange.svg)](https://www.moph.go.th/)
 
@@ -13,8 +13,9 @@
 **`medical-food-data-pipeline`** is an agent skill and data engineering framework designed for clinical nutritionists, hospital pharmacists, and medical food manufacturers. It automates 360° product label ingestion, OCR text extraction, regulatory standardisation, and 100% dynamic Excel workbook generation compliant with Thai Food and Drug Administration (FDA) **MOPH Notification No. 445 (B.E. 2566 / 2023)**.
 
 ### Key Capabilities
-- **Regulatory Compliance**: Aligns nutrient classifications, mandatory minerals, and vitamins with Thai FDA **MOPH Notification No. 445**.
+- **Regulatory Compliance**: Aligns nutrient classifications, mandatory minerals, and vitamins with Thai FDA **MOPH Notification No. 445** (see `references/moph_445_rules.md`).
 - **1,000 kcal Normalization**: Automatically calculates dilution factors, macro distributions (Caloric % Distribution: Protein 4 kcal/g, Fat 9 kcal/g, Carbohydrate 4 kcal/g), and osmolarity.
+- **Universal SSOT Generator**: `scripts/build_deliverables.py` consumes a single `.py` or `.json` file (validated against `assets/brand_data_schema.json`) to atomically emit Set 1/Set 2 Markdowns, Standalone & Master Excel workbooks, and Brand `README.md` with zero hardcoded row indices.
 - **Dynamic Excel Generation**: Emits formula-driven Excel models using `openpyxl` with zero static constants, formatted with professional Thai fonts (`TH Sarabun New` or `Cordia New`).
 - **Cross-Platform Agent Support**: Native manifests for **Claude Code**, **Codex**, and universal **Agent Skills** CLI.
 
@@ -25,10 +26,11 @@
 **`medical-food-data-pipeline`** คือทักษะสำหรับระบบเอเจนต์ปัญญาประดิษฐ์ (AI Agent Skill) และไปป์ไลน์วิศวกรรมข้อมูลทางการแพทย์ พัฒนาขึ้นเพื่อช่วยนักกำหนดอาหาร เภสัชกรโรงพยาบาล และผู้ผลิตอาหารทางการแพทย์ ในการสกัดและตรวจสอบข้อมูลผลิตภัณฑ์อาหารทางการแพทย์ (Medical Food / Enteral Nutrition) จากภาพถ่ายฉลากจริง 360 องศา หรือเอกสารทางการ
 
 ### ความสามารถหลัก
-1. **มาตรฐานกระทรวงสาธารณสุข**: สอดคล้องตามประกาศกระทรวงสาธารณสุข **ฉบับที่ 445 (พ.ศ. 2566)** เรื่อง อาหารทางการแพทย์
+1. **มาตรฐานกระทรวงสาธารณสุข**: สอดคล้องตามประกาศกระทรวงสาธารณสุข **ฉบับที่ 445 (พ.ศ. 2566)** เรื่อง ฉลากโภชนาการ (บัญชีหมายเลข 3 และข้อ 2.5)
 2. **การปรับสัดส่วนมาตรฐาน 1,000 kcal**: คำนวณ Dilution Factor, สัดส่วนพลังงานจากสารอาหารหลัก (% Distribution), และสารอาหารรองอย่างแม่นยำ
-3. **การสร้างไฟล์ Excel ด้วยสูตรไดนามิก 100%**: สร้างสมุดงาน Excel ผ่าน `openpyxl` โดยใช้สูตรคำนวณทั้งหมด ไม่ฝังค่าตัวเลขแบบตายตัว (Hardcoded) พร้อมจัดรูปแบบตัวอักษรภาษาไทยมาตรฐาน ได้แก่ **TH Sarabun New** และ **Cordia New**
-4. **รองรับเอเจนต์หลากหลายแพลตฟอร์ม**: มีไฟล์ Manifest สมบูรณ์ทั้งสำหรับ **Claude Code**, **Codex**, และ **Agent Skills**
+3. **ตัวสร้างเอกสารกลางแบบครบวงจร (`build_deliverables.py`)**: รองรับข้อมูล SSOT ทั้ง `.py` และ `.json` ตาม Schema v2 (`assets/brand_data_schema.json`) สร้าง Set 1, Set 2, Standalone Excel, Brand Master Excel, และ `README.md` พร้อมสูตรไดนามิก 100% ในคำสั่งเดียว
+4. **การสร้างไฟล์ Excel ด้วยสูตรไดนามิก 100%**: สร้างสมุดงาน Excel ผ่าน `openpyxl` โดยใช้สูตรคำนวณทั้งหมด ไม่ฝังค่าตัวเลขแบบตายตัว (Hardcoded) พร้อมจัดรูปแบบตัวอักษรภาษาไทยมาตรฐาน ได้แก่ **TH Sarabun New** และ **Cordia New**
+5. **รองรับเอเจนต์หลากหลายแพลตฟอร์ม**: มีไฟล์ Manifest สมบูรณ์ทั้งสำหรับ **Claude Code**, **Codex**, และ **Agent Skills**
 
 ---
 

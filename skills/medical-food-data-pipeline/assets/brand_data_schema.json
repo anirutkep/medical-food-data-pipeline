@@ -1,0 +1,200 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/anirutkep/medical-food-data-pipeline/schemas/brand_data_schema_v2.json",
+  "title": "Medical Food Canonical Brand Data Schema v2 (MOPH Notification No. 445)",
+  "description": "Canonical Single Source of Truth (SSOT) contract for medical food and enteral nutrition brand datasets consumed by build_deliverables.py, apply_unit_normalization.py, pipeline_audit.py, and ocr_row_extractor.py.",
+  "type": "object",
+  "required": ["BRAND_META", "PRODUCTS"],
+  "properties": {
+    "BRAND_META": {
+      "type": "object",
+      "required": ["brand_name", "master_excel"],
+      "properties": {
+        "brand_name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Display or folder name of the brand."
+        },
+        "master_excel": {
+          "type": "string",
+          "pattern": "\\.xlsx$",
+          "description": "Target filename for the multi-product Brand Master Excel workbook."
+        },
+        "description": {
+          "type": "string",
+          "description": "Optional brand overview for generated README.md."
+        }
+      },
+      "additionalProperties": true
+    },
+    "PRODUCTS": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "folder",
+          "trade_th",
+          "trade_en",
+          "base_type",
+          "base_value",
+          "base_kcal",
+          "serving_g",
+          "serving_kcal",
+          "nominal_pcf",
+          "clinical_exemptions",
+          "ingredients",
+          "nutrients"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 31,
+            "pattern": "^[A-Za-z0-9_\\- ]+$",
+            "description": "Unique product identifier (<=31 chars to serve directly as an Excel worksheet name)."
+          },
+          "folder": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Relative directory path for product deliverables."
+          },
+          "trade_th": { "type": "string", "minLength": 1 },
+          "trade_en": { "type": "string", "minLength": 1 },
+          "generic": { "type": "string" },
+          "flavor": { "type": "string" },
+          "pkg_type": { "type": "string" },
+          "net_weight_g": { "type": "number", "exclusiveMinimum": 0 },
+          "sachet_count": { "type": "integer", "minimum": 1 },
+          "sachet_g": { "type": "number", "exclusiveMinimum": 0 },
+          "fda": { "type": "string", "description": "Thai FDA registration number (เลขสารบบอาหาร อย.)." },
+          "ad_license": { "type": "string", "description": "Thai FDA ad license (ฆอ.) or explicit N/A note." },
+          "mit_code": { "type": "string", "description": "Made in Thailand (MiT) code or N/A (imported)." },
+          "halal": { "type": "string" },
+          "barcode": { "type": "string" },
+          "manufacturer": { "type": "string" },
+          "importer": { "type": "string" },
+          "allergens": { "type": "string" },
+          "osmolality": { "type": "string" },
+          "base_type": {
+            "type": "string",
+            "enum": ["powder", "rtd_liquid"],
+            "description": "Formulation base: 'powder' (g) or 'rtd_liquid' (mL)."
+          },
+          "base_value": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "Base reference quantity on label (e.g. 100.0 g or 100.0 mL / 237.0 mL)."
+          },
+          "base_kcal": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "Energy (kcal) per base_value."
+          },
+          "serving_g": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "Serving quantity in grams (powder) or mL (rtd_liquid; alias serving_size)."
+          },
+          "serving_size": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "Optional explicit unit-neutral alias for serving_g (useful for rtd_liquid mL)."
+          },
+          "serving_unit": {
+            "type": "string",
+            "enum": ["g", "mL"]
+          },
+          "serving_kcal": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "Energy (kcal) per serving."
+          },
+          "reconstituted_ml_per_serving": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "Final prepared liquid volume (mL) per serving for powder formulas."
+          },
+          "preparation_note": { "type": "string" },
+          "nominal_pcf": {
+            "type": "array",
+            "minItems": 3,
+            "maxItems": 3,
+            "items": { "type": "number", "minimum": 0, "maximum": 100 },
+            "description": "Stated [Protein %, Fat %, Carbohydrate %] energy distribution summing to ~100."
+          },
+          "clinical_exemptions": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Canonical MOPH 445 nutrient keys exempted from standard RDI/outlier checks."
+          },
+          "nutrient_forms": {
+            "type": "object",
+            "properties": {
+              "vitamin_e": { "type": "string", "enum": ["d-alpha", "dl-alpha", "all-rac", "rrr-alpha"] },
+              "folate": { "type": "string", "enum": ["folic_acid", "food_folate", "dfe_stated"] },
+              "vitamin_a": { "type": "string", "enum": ["preformed", "beta_carotene"] }
+            },
+            "additionalProperties": { "type": "string" },
+            "description": "Explicit chemical-form overrides for MOPH 445 Section 2.5 unit conversions."
+          },
+          "contraindications": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Additional clinical contraindications beyond the mandatory IV exclusion."
+          },
+          "special_systems": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Bullet descriptions of specialized nutritional systems for Set 2 Section 3."
+          },
+          "provenance": {
+            "type": "object",
+            "properties": {
+              "source_files": {
+                "type": "array",
+                "items": { "type": "string" }
+              },
+              "extracted_date": { "type": "string" },
+              "notes": { "type": "string" }
+            },
+            "additionalProperties": true
+          },
+          "ingredients": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "array",
+              "prefixItems": [
+                { "type": "string", "minLength": 1 },
+                { "type": "number", "minimum": 0, "maximum": 100 },
+                { "type": "string" }
+              ],
+              "minItems": 3,
+              "maxItems": 3
+            },
+            "description": "List of [ingredient_name, pct_w_w, clinical_role] summing to ~100%."
+          },
+          "nutrients": {
+            "type": "array",
+            "minItems": 4,
+            "items": {
+              "type": "array",
+              "prefixItems": [
+                { "type": "string", "minLength": 1 },
+                { "type": "string" },
+                { "type": ["number", "null"] },
+                { "type": ["number", "null"] }
+              ],
+              "minItems": 4,
+              "maxItems": 4
+            },
+            "description": "List of [nutrient_name, label_unit, value_per_base, value_per_serving]."
+          }
+        },
+        "additionalProperties": true
+      }
+    }
+  }
+}

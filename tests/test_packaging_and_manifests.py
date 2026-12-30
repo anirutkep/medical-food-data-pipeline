@@ -71,7 +71,7 @@ class TestPackagingAndManifests(unittest.TestCase):
                 self.assertEqual(data.get("name"), "medical-food-data-pipeline")
                 self.assertEqual(data.get("skills"), "./skills/")
                 self.assertEqual(data.get("license"), "MIT")
-                self.assertEqual(data.get("version"), "0.1.1")
+                self.assertEqual(data.get("version"), "0.3.0")
 
             if is_marketplace:
                 self.assertEqual(data.get("name"), "medical-food-data-pipeline-marketplace")
@@ -84,7 +84,7 @@ class TestPackagingAndManifests(unittest.TestCase):
                 self.assertEqual(entry.get("source"), "./")
                 self.assertEqual(entry.get("skills"), "./skills/")
                 self.assertEqual(entry.get("license"), "MIT")
-                self.assertEqual(entry.get("version"), "0.1.1")
+                self.assertEqual(entry.get("version"), "0.3.0")
 
     def test_pyproject_toml(self):
         """Verify pyproject.toml conforms to PEP 621 specifications."""
@@ -96,7 +96,7 @@ class TestPackagingAndManifests(unittest.TestCase):
 
         project = data.get("project", {})
         self.assertEqual(project.get("name"), "medical-food-data-pipeline-skill")
-        self.assertEqual(project.get("version"), "0.1.1")
+        self.assertEqual(project.get("version"), "0.3.0")
         self.assertEqual(project.get("requires-python"), ">=3.10")
         self.assertIn("openpyxl>=3.1.0", project.get("dependencies", []))
         self.assertNotIn("<AUTHOR_NAME>", raw_text)
@@ -220,10 +220,13 @@ class TestSkillMdAndStylingPortability(unittest.TestCase):
             "<skill_dir>/scripts/ocr_row_extractor.py",
             "<skill_dir>/scripts/unit_normalizer.py",
             "<skill_dir>/scripts/apply_unit_normalization.py",
+            "<skill_dir>/scripts/build_deliverables.py",
             "<skill_dir>/scripts/pipeline_audit.py",
             "<skill_dir>/scripts/cleanup_workspace.py",
             "<skill_dir>/assets/brand_data_template.py",
+            "<skill_dir>/assets/brand_data_schema.json",
             "<skill_dir>/references/excel_styling_guide.md",
+            "<skill_dir>/references/moph_445_rules.md",
         ]
         for ref in required_refs:
             self.assertIn(ref, content, f"SKILL.md missing reference: '{ref}'")
@@ -316,7 +319,8 @@ class TestSkillMdAndStylingPortability(unittest.TestCase):
 
         self.assertIn("Anirut Kepan, RD", readme_text)
         self.assertIn("anirutkep/medical-food-data-pipeline", readme_text)
-        self.assertIn("0.1.1", readme_text)
+        self.assertIn("0.3.0", readme_text)
+        self.assertIn("เรื่อง ฉลากโภชนาการ", readme_text)
 
     def test_clinical_disclaimer_present(self):
         """Verify README.md and SKILL.md both include the clinical and regulatory disclaimer."""

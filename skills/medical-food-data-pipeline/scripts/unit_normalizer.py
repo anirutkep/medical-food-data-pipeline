@@ -10,6 +10,7 @@ References:
 
 from __future__ import annotations
 import re
+import unicodedata
 from typing import Optional, Tuple, Dict
 
 # 33 Official Thai RDI Nutrients (MOPH Notification No. 445, Appendix 3)
@@ -50,12 +51,45 @@ THAI_RDI_445_STANDARDS: Dict[str, Dict[str, object]] = {
     "chloride": {"no": 33, "th": "คลอไรด์", "en": "Chloride", "rdi": 2300.0, "unit": "mg"},
 }
 
+_FIBER_SUBFRACTION_MARKERS = (
+    "soluble",
+    "insoluble",
+    "ละลายน้ำ",
+    "ไม่ละลายน้ำ",
+    "ละลายในน้ำ",
+    "ไม่ละลายในน้ำ",
+)
+
 
 def canonicalize_nutrient_name(raw_name: str) -> Optional[str]:
     """Map Thai/English label nutrient strings to one of the 33 canonical keys (or None)."""
-    s = raw_name.strip().lower()
+    s = unicodedata.normalize("NFKC", raw_name).strip().lower()
     # Exclusions for sub-components or non-33 items that share substrings
-    if any(ex in s for ex in ("cahmb", "เอช เอ็ม บี", "hmb", "energy from fat", "พลังงานจากไขมัน", "เบตา-แคโรทีน", "beta-carotene", "mct", "mufa", "pufa", "linoleic", "linolenic", "omega", "โอเมก้า", "trans fat", "ไขมันทรานส์")):
+    if any(
+        ex in s
+        for ex in (
+            "cahmb",
+            "เอช เอ็ม บี",
+            "hmb",
+            "energy from fat",
+            "พลังงานจากไขมัน",
+            "เบตา-แคโรทีน",
+            "เบต้าแคโรทีน",
+            "เบต้า-แคโรทีน",
+            "beta-carotene",
+            "beta carotene",
+            "mct",
+            "mufa",
+            "pufa",
+            "linoleic",
+            "linolenic",
+            "omega",
+            "โอเมก้า",
+            "trans fat",
+            "ไขมันทรานส์",
+            "c-reactive protein",
+        )
+    ):
         return None
 
     # Order matters (e.g. B12 before B1, saturated_fat before total_fat)
@@ -69,8 +103,19 @@ def canonicalize_nutrient_name(raw_name: str) -> Optional[str]:
         return "protein"
     if any(k in s for k in ("คาร์โบไฮเดรต", "carbohydrate")):
         return "total_carbohydrate"
-    if any(k in s for k in ("ใยอาหาร", "dietary fiber", "fiber")) and not any(x in s for x in ("fos", "inulin", "phgg", "polydextrose", "soluble", "insoluble", "ละลายน้ำ", "ไม่ละลายน้ำ")):
-        return "dietary_fiber"
+
+    # Dietary Fiber:
+    # - Primary/total fiber rows (including parenthesized source descriptors such as
+    #   "ใยอาหาร (FOS)", "ใยอาหารทั้งหมด (Total Fiber / FOS)", "ใยอาหาร (Polydextrose)")
+    #   map to "dietary_fiber".
+    # - Sub-fraction rows (soluble/insoluble) return None unless explicitly marked total.
+    # - Standalone prebiotic rows without "ใยอาหาร"/"fiber" (e.g., "FOS", "Inulin") return None.
+    if any(k in s for k in ("ใยอาหาร", "dietary fiber", "total fiber", "fiber")):
+        is_explicit_total = any(t in s for t in ("ใยอาหารทั้งหมด", "total dietary fiber", "total fiber"))
+        is_subfraction = any(m in s for m in _FIBER_SUBFRACTION_MARKERS)
+        if is_explicit_total or not is_subfraction:
+            return "dietary_fiber"
+        return None
 
     # Vitamins
     if any(k in s for k in ("วิตามินเอ", "วิตามิน เอ", "vitamin a")):
@@ -134,30 +179,50 @@ def canonicalize_nutrient_name(raw_name: str) -> Optional[str]:
 
 
 def normalize_unit_token(raw_unit: str) -> str:
-    """Normalize verbose Thai/English unit strings into canonical unit tokens."""
-    u = raw_unit.strip()
-    ul = u.lower()
+    """Normalize verbose Thai/English unit strings (including Unicode μ/µ) into canonical tokens."""
+    u = unicodedata.normalize("NFKC", raw_unit).strip()
+    # Canonicalize both Micro Sign (U+00B5) and Greek Small Letter Mu (U+03BC)
+    ul = u.replace("\u00b5", "mc").replace("\u03bc", "mc").lower()
+    ul = re.sub(r"\s+", " ", ul)
+
+    has_mcg = any(k in ul for k in ("mcg", "ไมโครกรัม", "มคก"))
+    has_mg = any(k in ul for k in ("mg", "มิลลิกรัม", "มก"))
+
     if "rae" in ul:
         return "mcg RAE"
-    if "re" in ul and ("mcg" in ul or "µg" in ul or "ไมโครกรัม" in ul or "มคก" in ul):
+    if re.search(r"\bre\b", ul) and has_mcg:
         return "mcg RE"
     if "dfe" in ul:
         return "mcg DFE"
-    if "ne" in ul and ("mg" in ul or "มก" in ul or "มิลลิกรัม" in ul):
+    if re.search(r"\bne\b", ul) and has_mg:
         return "mg NE"
-    if ("alpha-te" in ul or "α-te" in ul or "อัลฟา-โทโคฟีรอล" in ul or "te" in ul) and ("mg" in ul or "มก" in ul or "มิลลิกรัม" in ul):
+    if (
+        "alpha-te" in ul
+        or "α-te" in ul
+        or "อัลฟา-โทโคฟีรอล" in ul
+        or "แอลฟา-ทีอี" in ul
+        or re.search(r"\bte\b", ul)
+    ) and has_mg:
         return "mg alpha-TE"
-    if "iu" in ul or "หน่วยสากล" in ul:
+    if re.search(r"\biu\b", ul) or "หน่วยสากล" in ul:
         return "IU"
     if "kcal" in ul or "กิโลแคลอรี" in ul:
         return "kcal"
     if "kj" in ul or "กิโลจูล" in ul:
         return "kJ"
-    if any(k in ul for k in ("mcg", "µg", "ไมโครกรัม", "มคก")):
+    if has_mcg:
         return "mcg"
-    if any(k in ul for k in ("mg", "มิลลิกรัม", "มก")):
+    if has_mg:
         return "mg"
-    if ul in ("g", "กรัม") or "กรัม (g)" in ul:
+    if ul in ("ml", "มล.", "มล", "มิลลิลิตร") or "มิลลิลิตร" in ul:
+        return "mL"
+    if (
+        ul in ("g", "ก.", "ก", "กรัม")
+        or "กรัม (g)" in ul
+        or "g (กรัม)" in ul
+        or re.fullmatch(r"g\s*\(.*\)", ul)
+        or re.fullmatch(r"กรัม\s*\(.*\)", ul)
+    ):
         return "g"
     return u
 
@@ -170,16 +235,38 @@ def _si_mass_factor(src_unit: str, dst_unit: str) -> Optional[float]:
     return None
 
 
+def _detect_vitamin_e_form(
+    ingredients_text: str = "",
+    nutrient_forms: Optional[Dict[str, str]] = None,
+) -> Optional[str]:
+    """Resolve explicit or ingredient-inferred vitamin E form ('d-alpha' | 'dl-alpha' | None)."""
+    if nutrient_forms:
+        val = str(nutrient_forms.get("vitamin_e", "")).strip().lower()
+        if val in ("d-alpha", "rrr", "rrr-alpha", "natural"):
+            return "d-alpha"
+        if val in ("dl-alpha", "all-rac", "synthetic"):
+            return "dl-alpha"
+
+    ing_lower = unicodedata.normalize("NFKC", ingredients_text).lower()
+    if re.search(r"\b(dl-alpha|dl-α|all-rac)\b", ing_lower):
+        return "dl-alpha"
+    if re.search(r"\b(d-alpha|d-α|rrr-alpha|rrr-α)\b", ing_lower):
+        return "d-alpha"
+    return None
+
+
 def get_conversion_factor(
     canon_key: Optional[str] = None,
     raw_unit: str = "",
     ingredients_text: str = "",
     canonical_nutrient: Optional[str] = None,
+    nutrient_forms: Optional[Dict[str, str]] = None,
 ) -> Tuple[float, str, str]:
     """
     Return (multiplier, target_unit, assumption_note) according to MOPH 445 Section 2.5 & Appendix 3.
     Accepts either `canon_key` or `canonical_nutrient` for compatibility.
-    If nutrient is not in the 33-item Thai RDI table, falls back to SI/ASCII unit cleanup with factor 1.0.
+    Optional `nutrient_forms` dict allows explicit chemical-form specification
+    (e.g. {"vitamin_e": "dl-alpha", "folate": "food_folate", "vitamin_a": "beta_carotene"}).
     """
     key = canon_key if canon_key is not None else canonical_nutrient
     src = normalize_unit_token(raw_unit)
@@ -195,10 +282,18 @@ def get_conversion_factor(
     if si is not None:
         return (si, target, "")
 
-    ing_lower = ingredients_text.lower()
+    forms = nutrient_forms or {}
 
     # Section 2.5 specific vitamin rules
     if key == "vitamin_a":
+        vit_a_form = str(forms.get("vitamin_a", "")).strip().lower()
+        if vit_a_form in ("beta_carotene", "beta-carotene", "provitamin_a"):
+            if src == "IU":
+                return (0.05, target, "ข้อ 2.5: 1 IU beta-carotene = 0.05 mcg RAE (20 IU = 1 mcg RAE)")
+            if src == "mcg":
+                return (1.0 / 12.0, target, "ข้อ 2.5: 12 mcg beta-carotene = 1 mcg RAE")
+            if src == "mg":
+                return (1000.0 / 12.0, target, "ข้อ 2.5: 12 mcg beta-carotene = 1 mcg RAE (mg -> mcg RAE)")
         if src == "IU":
             return (0.3, target, "ข้อ 2.5: 1 IU retinol = 0.3 mcg RAE (สมมติฐาน preformed vitamin A)")
         if src == "mcg RE":
@@ -213,12 +308,14 @@ def get_conversion_factor(
             return (1.0 / 40.0, target, "ข้อ 2.5: 1 mcg cholecalciferol = 40 IU vitamin D")
 
     if key == "vitamin_e":
+        vit_e_form = _detect_vitamin_e_form(ingredients_text, nutrient_forms)
         if src == "IU":
-            # Check ingredients for natural d-alpha vs synthetic dl-alpha / all-rac
-            if re.search(r"\b(d-alpha|d-α|rrr-alpha|rrr-α)\b", ing_lower) and "dl-alpha" not in ing_lower:
+            if vit_e_form == "d-alpha":
                 return (1.0 / 1.5, target, "ข้อ 2.5: 1 mg alpha-TE = 1.5 IU (d-alpha-tocopherol)")
             return (1.0 / 2.22, target, "ข้อ 2.5: 1 mg alpha-TE = 2.22 IU (all-rac/dl-alpha-tocopherol ค่าเริ่มต้น)")
         if src == "mg":
+            if vit_e_form == "dl-alpha":
+                return (0.5, target, "ข้อ 2.5: 1 mg alpha-TE = 2 mg all-rac/dl-alpha-tocopherol (x 0.5)")
             return (1.0, target, "สมมติฐาน 1 mg alpha-tocopherol = 1 mg alpha-TE")
 
     if key == "niacin":
@@ -228,6 +325,12 @@ def get_conversion_factor(
             return (0.001, target, "ข้อ 2.5: 1,000 mcg = 1 mg niacin = 1 mg NE")
 
     if key == "folate":
+        folate_form = str(forms.get("folate", "")).strip().lower()
+        if folate_form in ("food_folate", "natural", "dfe", "dfe_stated"):
+            if src == "mcg":
+                return (1.0, target, "ข้อ 2.5: 1 mcg DFE = 1 mcg food folate (ธรรมชาติ/DFE)")
+            if src == "mg":
+                return (1000.0, target, "ข้อ 2.5: 1 mg food folate = 1,000 mcg DFE")
         if src == "mcg":
             return (1.0 / 0.6, target, "ข้อ 2.5: 1 mcg DFE = 0.6 mcg folic acid added (x 1.6667)")
         if src == "mg":
@@ -241,10 +344,16 @@ def normalize_nutrient(
     raw_unit: str,
     value_1000kcal: Optional[float],
     ingredients_text: str = "",
+    nutrient_forms: Optional[Dict[str, str]] = None,
 ) -> Dict[str, object]:
     """Compute normalized 1,000 kcal value, target unit, multiplier, and assumption note."""
     canon = canonicalize_nutrient_name(raw_name)
-    factor, target_unit, note = get_conversion_factor(canon, raw_unit, ingredients_text)
+    factor, target_unit, note = get_conversion_factor(
+        canon,
+        raw_unit,
+        ingredients_text,
+        nutrient_forms=nutrient_forms,
+    )
     norm_val = round(float(value_1000kcal) * factor, 2) if isinstance(value_1000kcal, (int, float)) else None
     return {
         "canonical_key": canon,
